@@ -210,6 +210,21 @@ class DJ_Auth {
         unset($_COOKIE['dj_desk_session']);
     }
 
+    public static function revoke_user_sessions(string $userId, bool $keepCurrent = false): void {
+        $sessions_table = DJ_Database::get_table_name('sessions');
+        if ($keepCurrent) {
+            $cookieToken = $_COOKIE['dj_desk_session'] ?? ($_SERVER['HTTP_X_DJ_SESSION'] ?? '');
+            if ($cookieToken !== '') {
+                DJ_Database::query(
+                    "DELETE FROM $sessions_table WHERE user_id = ? AND token <> ?",
+                    [$userId, hash('sha256', $cookieToken)]
+                );
+                return;
+            }
+        }
+        DJ_Database::delete($sessions_table, ['user_id' => $userId]);
+    }
+
     public static function create_invitation(string $eventId, string $email, string $scope = 'planner', string $name = ''): string {
         $inv_table = DJ_Database::get_table_name('invitations');
         $token = bin2hex(random_bytes(32));
@@ -257,6 +272,7 @@ class DJ_Auth {
         } else {
             $userId = $user['id'];
             DJ_Database::update($users_table, ['password' => $hashed], ['id' => $userId]);
+            self::revoke_user_sessions($userId, false);
         }
 
         if ($inv['access_scope'] === 'contract') {

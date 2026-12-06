@@ -83,12 +83,27 @@ function save_config_file(array $cfg): array {
         return ['ok' => false, 'error' => "Cannot write to config.php. Please check write permissions on folder: $dir"];
     }
     $export = "<?php\n/**\n * DJ Live Request Desk & Event Manager - Active Configuration\n */\n\nreturn " . var_export($cfg, true) . ";\n";
-    $bytes = @file_put_contents($configFile, $export, LOCK_EX);
-    if ($bytes === false) {
-        $lastErr = error_get_last();
-        return ['ok' => false, 'error' => "Failed to write config.php: " . ($lastErr['message'] ?? 'Permission denied')];
+    $tmpFile = is_writable($dir) ? @tempnam($dir, '.config-') : false;
+    if ($tmpFile !== false && @file_put_contents($tmpFile, $export, LOCK_EX) !== false) {
+        @chmod($tmpFile, 0640);
+        if (!@rename($tmpFile, $configFile)) {
+            @unlink($tmpFile);
+            $bytes = @file_put_contents($configFile, $export, LOCK_EX);
+            if ($bytes === false) {
+                $lastErr = error_get_last();
+                return ['ok' => false, 'error' => "Failed to write config.php: " . ($lastErr['message'] ?? 'Permission denied')];
+            }
+            @chmod($configFile, 0640);
+        }
+    } else {
+        if ($tmpFile !== false) @unlink($tmpFile);
+        $bytes = @file_put_contents($configFile, $export, LOCK_EX);
+        if ($bytes === false) {
+            $lastErr = error_get_last();
+            return ['ok' => false, 'error' => "Failed to write config.php: " . ($lastErr['message'] ?? 'Permission denied')];
+        }
+        @chmod($configFile, 0640);
     }
-    @chmod($configFile, 0640);
     if (function_exists('opcache_invalidate')) {
         @opcache_invalidate($configFile, true);
     }
@@ -613,6 +628,7 @@ if ($path === 'admin/settings' && $method === 'PUT') {
         $adminId = $session['user']['id'];
         $hashed = DJ_Auth::hash_password($input['admin']['password']);
         DJ_Database::update($users_table, ['password' => $hashed], ['id' => $adminId]);
+        DJ_Auth::revoke_user_sessions($adminId, true);
     }
 
     $saveRes = save_config_file($newConfig);
@@ -845,6 +861,9 @@ if (preg_match('#^admin/users/([a-f0-9-]+)$#', $path, $m)) {
 
         if (!empty($updates)) {
             DJ_Database::update($users_table, $updates, ['id' => $targetId]);
+            if (isset($updates['password'])) {
+                DJ_Auth::revoke_user_sessions($targetId, $targetId === ($session['user']['id'] ?? ''));
+            }
             if (isset($updates['email']) && ($config['admin']['email'] ?? '') === $target['email']) {
                 $config['admin']['email'] = $updates['email'];
                 save_config_file($config);

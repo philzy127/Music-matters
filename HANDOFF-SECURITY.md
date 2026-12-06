@@ -30,5 +30,11 @@ Read this before merging `Staging` into your fork or deploying.
   - `dj-desk/api/index.php`: contract download HTML escapes `revision`, `status`, and `created_at` with `ENT_QUOTES`, and casts `revision` to `(int)` in the `Content-Disposition` filename.
   - `package-ui.js`, `service-controls.js`, `guided-planner.js`: escaped stored quote/selection fields (`guestCount`, `quantity`, `hazeApproval`, `bubblesApproval`, section headings) and coerced numeric input attributes via `Number(...) || 0`.
 
-## Still open from the audit
-Schema/DDL consolidation, `faq-question.php` spam/rate-limit hardening, and duplicate asset cleanup.
+## Security & stability batch 3
+- **`faq-question.php`:** fixed fallback `mail()` header formatting (previously `implode` dropped `From:` / `Reply-To:` / `Content-Type:` header names), added `X-Content-Type-Options: nosniff`, and added a secondary per-IP cooldown so rotating email addresses cannot bypass rate limiting.
+- **Session revocation on password change (`Auth.php`, `api/index.php`):** changing an admin password or accepting an invitation now revokes other active sessions for that user.
+- **Database prefix & atomic config writes (`Database.php`, `api/index.php`):** validated `db.prefix` against `/^[a-zA-Z0-9_]{0,32}$/` and made `save_config_file()` write atomically via temp file + `rename()`.
+- **Dead asset cleanup:** removed 16 unreferenced `.png` previews in `public_html/dj-desk/` and 4 unreferenced hashed CSS/JS files (~30 MB). All UI views use the `.webp` previews and current unhashed files.
+
+## Remaining optional refactoring (non-blocking)
+- Consolidating lazy `CREATE TABLE IF NOT EXISTS` statements into a single schema file, and splitting `api/index.php` into smaller route files if future feature work warrants it.

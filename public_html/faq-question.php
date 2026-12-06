@@ -3,6 +3,7 @@
 declare(strict_types=1);
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
+header('X-Content-Type-Options: nosniff');
 
 function reply(int $code, array $body): never {
     http_response_code($code);
@@ -85,6 +86,19 @@ if ($last > time() - 60) {
     fclose($lock);
     reply(429, ['error' => 'Please wait a minute before sending another question.']);
 }
+// Secondary per-IP throttle so rotating email addresses cannot bypass the cooldown.
+$ipBucket = sys_get_temp_dir() . '/dj-faq-ip-' . hash('sha256', (string)($_SERVER['REMOTE_ADDR'] ?? '')) . '.lock';
+$ipLock = @fopen($ipBucket, 'c+');
+if ($ipLock && flock($ipLock, LOCK_EX)) {
+    $ipLast = (int)stream_get_contents($ipLock);
+    if ($ipLast > time() - 20) {
+        flock($ipLock, LOCK_UN);
+        fclose($ipLock);
+        flock($lock, LOCK_UN);
+        fclose($lock);
+        reply(429, ['error' => 'Please wait a moment before sending another question.']);
+    }
+}
 
 $accepted = false;
 if ($mailerActive) {
@@ -99,9 +113,9 @@ if ($mailerActive) {
     }
     $body = "New website FAQ question\n\nName: $name\nEmail: $email\n\nQuestion:\n$question\n\nReply directly to this message to answer the visitor. Do not publish their name or email in the FAQs.\n";
     $headers = [
-        'From'         => 'DJ Jesse B Website <' . $sender . '>',
-        'Reply-To'     => $email,
-        'Content-Type' => 'text/plain; charset=UTF-8'
+        'From: DJ Jesse B Website <' . $sender . '>',
+        'Reply-To: ' . $email,
+        'Content-Type: text/plain; charset=UTF-8'
     ];
     $accepted = @mail('djgourmet@me.com', 'Website question for DJ Jesse B', $body, implode("\r\n", $headers));
 }
@@ -110,8 +124,17 @@ if ($accepted) {
     ftruncate($lock, 0);
     rewind($lock);
     fwrite($lock, (string)time());
+    if ($ipLock) {
+        ftruncate($ipLock, 0);
+        rewind($ipLock);
+        fwrite($ipLock, (string)time());
+    }
 }
 
+if ($ipLock) {
+    flock($ipLock, LOCK_UN);
+    fclose($ipLock);
+}
 flock($lock, LOCK_UN);
 fclose($lock);
 

@@ -26,7 +26,11 @@ class DJ_Database {
 
         self::$config = $config;
         $db = $config['db'] ?? [];
-        self::$prefix = $db['prefix'] ?? 'dj_';
+        $prefix = (string)($db['prefix'] ?? 'dj_');
+        if (!preg_match('/^[a-zA-Z0-9_]{0,32}$/', $prefix)) {
+            throw new InvalidArgumentException('Invalid database table prefix.');
+        }
+        self::$prefix = $prefix;
 
         $driver = strtolower($db['driver'] ?? 'mysql');
         try {
