@@ -7,6 +7,9 @@
 header('Content-Type: application/json; charset=utf-8');
 header('X-Content-Type-Options: nosniff');
 header('X-Frame-Options: SAMEORIGIN');
+// Never reuse an authenticated JSON response after a session changes.
+header('Cache-Control: no-store, no-cache, must-revalidate, private');
+header('Pragma: no-cache');
 
 // Global exception handler ensuring all errors produce valid JSON
 set_exception_handler(function (\Throwable $e) {
@@ -40,12 +43,16 @@ $config = file_exists($configFile) ? require $configFile : [];
 
 require_once __DIR__ . '/Database.php';
 require_once __DIR__ . '/Auth.php';
+require_once __DIR__ . '/RequestLifecycle.php';
+require_once __DIR__ . '/RequestKiosk.php';
 require_once __DIR__ . '/QRCode.php';
 require_once __DIR__ . '/Mailer.php';
+require_once __DIR__ . '/GoogleCalendar.php';
 
 // Initialize transactional email service
 $mailConfig = $config['email'] ?? [];
 $mailConfig['admin_email'] = $config['admin']['email'] ?? 'djgourmet@me.com';
+$mailConfig['staging_test_inbox'] = $config['admin']['email'] ?? '';
 $mailConfig['from_name'] = $mailConfig['from_name'] ?? ($config['brand']['name'] ?? 'DJ Jesse B');
 DJ_Mailer::init($mailConfig);
 
@@ -133,6 +140,8 @@ function require_admin(): array {
     return $session;
 }
 
+require_once __DIR__ . '/ClientBooking.php';
+
 // Method & Route parsing
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 if ($method === 'OPTIONS') {
@@ -166,13 +175,126 @@ $host = $_SERVER['HTTP_HOST'] ?? 'localhost';
 $appRoot = rtrim(dirname(dirname($_SERVER['SCRIPT_NAME'] ?? '/')), '/\\');
 $baseUrl = $protocol . $host . ($appRoot ? $appRoot : '');
 
+DJ_GoogleCalendar::route($path, $method, $input);
+require_once __DIR__ . '/RetainerCheckout.php';
+DJ_RetainerCheckout::route($path, $method, $config);
+
+// Private Social Media drafts, stored in the Desk database and never auto-published.
+if (strpos($path, 'admin/social-posts') === 0) {
+    require_db();
+    require_admin();
+    $posts = DJ_Database::get_table_name('social_posts');
+    DJ_Database::pdo()->exec("CREATE TABLE IF NOT EXISTS $posts (
+        id varchar(64) NOT NULL PRIMARY KEY,
+        platform varchar(16) NOT NULL,
+        planned_date date NOT NULL,
+        title varchar(120) NOT NULL,
+        caption text NULL,
+        media text NULL,
+        is_published integer NOT NULL DEFAULT 0,
+        created_at datetime NOT NULL,
+        updated_at datetime NOT NULL
+    )");
+    if ($path === 'admin/social-posts' && $method === 'GET') {
+        json_response(DJ_Database::get_results("SELECT * FROM $posts ORDER BY planned_date ASC, created_at DESC"));
+    }
+    if ($path === 'admin/social-posts' && $method === 'POST') {
+        $platform = (string)($input['platform'] ?? '');
+        $plannedDate = (string)($input['planned_date'] ?? '');
+        $title = trim((string)($input['title'] ?? ''));
+        $validDate = static function($value) { $d = DateTimeImmutable::createFromFormat('!Y-m-d', $value); return $d && $d->format('Y-m-d') === $value; };
+        if (!in_array($platform, ['Facebook','TikTok','Both'], true)) json_error('Choose a valid platform', 400, 'platform');
+        if (!$validDate($plannedDate)) json_error('Choose a valid planned date', 400, 'planned_date');
+        if ($title === '' || mb_strlen($title) > 120) json_error('Enter a post idea (120 characters maximum)', 400, 'title');
+        $id = DJ_Database::uuid();
+        $now = DJ_Database::now();
+        DJ_Database::insert($posts, [
+            'id'=>$id, 'platform'=>$platform, 'planned_date'=>$plannedDate, 'title'=>$title,
+            'caption'=>substr(trim((string)($input['caption'] ?? '')),0,10000),
+            'media'=>substr(trim((string)($input['media'] ?? '')),0,2000),
+            'is_published'=>0, 'created_at'=>$now, 'updated_at'=>$now
+        ]);
+        json_response(['id'=>$id, 'ok'=>true], 201);
+    }
+    if (preg_match('#^admin/social-posts/([a-f0-9-]+)$#', $path, $postMatch)) {
+        $existing = DJ_Database::get_row("SELECT id FROM $posts WHERE id = ?", [$postMatch[1]]);
+        if (!$existing) json_error('Post idea not found', 404);
+        if ($method === 'PUT') {
+            if (!array_key_exists('is_published', $input)) json_error('Post status is required');
+            $published = filter_var($input['is_published'], FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE);
+            if ($published === null) json_error('Invalid post status');
+            DJ_Database::update($posts, ['is_published'=>$published ? 1 : 0, 'updated_at'=>DJ_Database::now()], ['id'=>$postMatch[1]]);
+            json_response(['ok'=>true]);
+        }
+        if ($method === 'DELETE') {
+            DJ_Database::delete($posts, ['id'=>$postMatch[1]]);
+            json_response(['ok'=>true]);
+        }
+    }
+    json_error('Unsupported social post request', 405);
+}
+
+// Private business ledger; created lazily so existing installations migrate safely.
+if (strpos($path, 'admin/finance') === 0) {
+    require_db();
+    require_admin();
+    $ledger = DJ_Database::get_table_name('finance_items');
+    DJ_Database::pdo()->exec("CREATE TABLE IF NOT EXISTS $ledger (
+        id varchar(64) NOT NULL PRIMARY KEY,
+        kind varchar(16) NOT NULL,
+        title varchar(255) NOT NULL,
+        amount decimal(12,2) NOT NULL DEFAULT 0,
+        category varchar(100) NOT NULL DEFAULT '',
+        item_date date NOT NULL,
+        frequency varchar(16) NOT NULL DEFAULT 'once',
+        end_date date NULL,
+        status varchar(32) NOT NULL DEFAULT '',
+        notes text NULL,
+        created_at datetime NOT NULL
+    )");
+    if ($path === 'admin/finance' && $method === 'GET') {
+        json_response(DJ_Database::get_results("SELECT * FROM $ledger ORDER BY item_date DESC, created_at DESC"));
+    }
+    $editingFinance = preg_match('#^admin/finance/([a-f0-9-]+)$#', $path, $financeMatch) && $method === 'PUT';
+    if (($path === 'admin/finance' && $method === 'POST') || $editingFinance) {
+        if ($editingFinance && !DJ_Database::get_row("SELECT id FROM $ledger WHERE id = ?", [$financeMatch[1]])) json_error('Entry not found', 404);
+        $kind = (string)($input['kind'] ?? '');
+        $frequency = (string)($input['frequency'] ?? 'once');
+        $title = trim((string)($input['title'] ?? ''));
+        $amount = $input['amount'] ?? null;
+        $dateValue = (string)($input['item_date'] ?? '');
+        $endDate = (string)($input['end_date'] ?? '');
+        if (!in_array($kind, ['income','expense','wish'], true) || !in_array($frequency, ['once','monthly','yearly'], true)) json_error('Invalid entry type or frequency');
+        if ($kind !== 'expense') $frequency = 'once';
+        if ($title === '' || mb_strlen($title) > 255) json_error('Enter a description (255 characters maximum)', 400, 'title');
+        if (!is_numeric($amount) || !is_finite((float)$amount) || (float)$amount < 0 || (float)$amount > 99999999) json_error('Enter a valid positive amount', 400, 'amount');
+        $validDate = static function($value) { $d = DateTimeImmutable::createFromFormat('!Y-m-d', $value); return $d && $d->format('Y-m-d') === $value; };
+        if (!$validDate($dateValue) || ($endDate !== '' && (!$validDate($endDate) || $endDate < $dateValue))) json_error('Enter a valid date range', 400, 'item_date');
+        $status = (string)($input['status'] ?? '');
+        if ($kind === 'wish' && !in_array($status, ['Considering','Saving','Ready to buy','Purchased'], true)) json_error('Invalid wish-list status');
+        $data = ['kind'=>$kind,'title'=>$title,'amount'=>round((float)$amount,2),'category'=>substr(trim((string)($input['category'] ?? '')),0,100),'item_date'=>$dateValue,'frequency'=>$frequency,'end_date'=>$endDate ?: null,'status'=>$kind === 'wish' ? $status : '', 'notes'=>substr(trim((string)($input['notes'] ?? '')),0,2000)];
+        if ($editingFinance) {
+            DJ_Database::update($ledger, $data, ['id'=>$financeMatch[1]]);
+            json_response(['id'=>$financeMatch[1], 'ok'=>true]);
+        }
+        $id = DJ_Database::uuid();
+        DJ_Database::insert($ledger, ['id'=>$id] + $data + ['created_at'=>DJ_Database::now()]);
+        json_response(['id'=>$id], 201);
+    }
+    if (preg_match('#^admin/finance/([a-f0-9-]+)$#', $path, $financeMatch) && $method === 'DELETE') {
+        DJ_Database::delete($ledger, ['id'=>$financeMatch[1]]);
+        json_response(['ok'=>true]);
+    }
+    json_error('Unsupported finance request', 405);
+}
+
 // -------------------------------------------------------------
 // 1. SETUP & CONFIGURATION ROUTES
 // -------------------------------------------------------------
 
 if ($path === 'setup/status' && $method === 'GET') {
     $availableDrivers = PDO::getAvailableDrivers();
-    
+
     $hasAdminUser = false;
     if ($dbConnected) {
         try {
@@ -488,6 +610,56 @@ if ($path === 'admin/settings' && $method === 'PUT') {
     json_response(['ok' => true, 'message' => 'Settings saved successfully.']);
 }
 
+if ($path === 'admin/email/compose' && $method === 'POST') {
+    require_db();
+    $session = require_admin();
+    if (empty($session['csrf']) || !hash_equals($session['csrf'], (string)($_SERVER['HTTP_X_CSRF_TOKEN'] ?? ''))) {
+        json_error('Session validation failed. Refresh and try again.', 403);
+    }
+    $to = $input['to'] ?? null;
+    $subject = $input['subject'] ?? null;
+    $body = $input['body'] ?? null;
+    $requestId = $input['requestId'] ?? null;
+    if (($input['sendConfirmed'] ?? false) !== true) {
+        json_error('Confirm sending before this email can be delivered.', 409);
+    }
+    if (!is_string($to) || !filter_var($to, FILTER_VALIDATE_EMAIL)) {
+        json_error('Enter a valid recipient address.', 422);
+    }
+    if (!is_string($subject) || trim($subject) === '' || strlen($subject) > 1200 || preg_match('/[\r\n]/', $subject)
+        || !is_string($body) || trim($body) === '' || strlen($body) > 32000
+        || !is_string($requestId) || !preg_match('/\A[a-f0-9-]{36}\z/', $requestId)) {
+        json_error('Enter a single-line subject and a message within the length limits.', 422);
+    }
+
+    $attachments = [];
+    if (isset($input['attachment'])) {
+        $file = $input['attachment'];
+        $filename = $file['filename'] ?? null;
+        $content = $file['content'] ?? null;
+        if (!is_string($filename) || !preg_match('/\A[^\/\\\\\x00-\x1f]{1,150}\.pdf\z/i', $filename)
+            || !is_string($content) || strlen($content) > 2796204) {
+            json_error('Choose a PDF under 2 MB.', 422);
+        }
+        $decoded = base64_decode($content, true);
+        if ($decoded === false || strlen($decoded) > 2097152 || substr($decoded, 0, 5) !== '%PDF-') {
+            json_error('Choose a valid PDF under 2 MB.', 422);
+        }
+        $attachments[] = ['filename' => $filename, 'content' => base64_encode($decoded)];
+    }
+
+    $result = DJ_Mailer::sendDeskDraft($to, $subject, $body, $requestId, $attachments);
+    if (empty($result['ok'])) {
+        $code = (int)($result['httpCode'] ?? 0);
+        if ($code) json_error('Resend did not confirm the send (HTTP ' . $code . '). Check Desk Settings or retry the same draft.', 502);
+        if (strpos($result['error'], 'Network error') === 0) {
+            json_error('Resend did not confirm the send. Retry the same draft before sending manually.', 502);
+        }
+        json_error($result['error'], 503);
+    }
+    json_response(['ok' => true, 'message' => 'Resend accepted the email.']);
+}
+
 if ($path === 'admin/email/test' && $method === 'POST') {
     require_db();
     $session = require_admin();
@@ -753,6 +925,10 @@ if ($path === 'auth/me' && $method === 'GET') {
 
 if ($path === 'auth/login' && $method === 'POST') {
     require_db();
+    if (DJ_RequestKiosk::credential($_COOKIE[DJ_RequestKiosk::COOKIE] ?? '')) {
+        DJ_RequestKiosk::install();
+        if (DJ_RequestKiosk::blocksSignIn()) json_error('End the request kiosk before signing in on this device.', 403);
+    }
     $email = $input['email'] ?? '';
     $password = $input['password'] ?? '';
     try {
@@ -799,6 +975,7 @@ if ($path === 'events' && $method === 'POST') {
     if (isset($saved['error'])) {
         json_error($saved['error'], $saved['code'] ?? 400);
     }
+    $saved['_calendarSync'] = DJ_GoogleCalendar::onEventSaved($saved);
     json_response($saved, 201);
 }
 
@@ -812,10 +989,11 @@ if (preg_match('#^events/([a-f0-9-]+)$#', $path, $m)) {
         json_response($event);
     } elseif ($method === 'PUT') {
         require_admin();
-        $saved = DJ_Database::save_event($input, $id);
+        $saved = DJ_RequestLifecycle::saveBooking($input, $id);
         if (isset($saved['error'])) {
             json_error($saved['error'], $saved['code'] ?? 400);
         }
+        $saved['_calendarSync'] = DJ_GoogleCalendar::onEventSaved($saved);
         json_response($saved);
     }
 }
@@ -845,11 +1023,62 @@ if ($path === 'portal/events' && $method === 'GET') {
         $results = [];
         foreach ($eIds as $eid) {
             $ev = DJ_Database::get_event($eid);
-            if ($ev) $results[] = $ev;
+            if ($ev) {
+                $ev['accessMode'] = DJ_ClientBooking::access($session['user'], $ev);
+                $ev['bookingStep'] = DJ_ClientBooking::step($ev, $ev['accessMode']);
+                $results[] = $ev;
+            }
         }
         usort($results, fn($a, $b) => strcmp($a['date'] ?? '', $b['date'] ?? ''));
         json_response($results);
     }
+}
+
+if ($method === 'POST' && preg_match('#^portal/events/([a-f0-9-]+)/message$#', $path, $m)) {
+    require_db();
+    $session = require_auth();
+    if (($session['user']['role'] ?? '') !== 'client') {
+        json_error('This messaging option is for client accounts.', 403);
+    }
+    if (empty($session['csrf']) || !hash_equals($session['csrf'], (string)($_SERVER['HTTP_X_CSRF_TOKEN'] ?? ''))) {
+        json_error('Session validation failed. Refresh and try again.', 403);
+    }
+
+    $event = DJ_Database::get_event($m[1]);
+    if (!$event) json_error('Event not found', 404);
+    if (!DJ_ClientBooking::access($session['user'], $event)) {
+        json_error('You do not have access to this event portal.', 403);
+    }
+
+    $body = $input['message'] ?? null;
+    if (!is_string($body) || trim($body) === '' || mb_strlen(trim($body), 'UTF-8') > 4000) {
+        json_error('Enter a message up to 4,000 characters.', 422, 'message');
+    }
+    $senderEmail = trim((string)($session['user']['email'] ?? ''));
+    if (!filter_var($senderEmail, FILTER_VALIDATE_EMAIL)) {
+        json_error('Your account email is unavailable. Contact Jesse for help.', 422);
+    }
+
+    $recipient = trim((string)($config['email']['reply_to'] ?? ''));
+    if (!filter_var($recipient, FILTER_VALIDATE_EMAIL)) {
+        $recipient = trim((string)($config['admin']['email'] ?? ''));
+    }
+    if (!filter_var($recipient, FILTER_VALIDATE_EMAIL)) {
+        json_error('Client messaging is not configured yet. Contact Jesse for help.', 503);
+    }
+
+    $sent = DJ_Mailer::sendPortalMessage(
+        $recipient,
+        $senderEmail,
+        (string)($event['name'] ?? 'Event'),
+        (string)($event['date'] ?? ''),
+        trim($body)
+    );
+    if (empty($sent['ok'])) {
+        error_log('Client portal message delivery failed for event ' . $m[1] . ': ' . (string)($sent['error'] ?? 'unknown delivery error'));
+        json_error('Your message could not be sent right now. Please try again later.', 502);
+    }
+    json_response(['ok' => true]);
 }
 
 // -------------------------------------------------------------
@@ -858,10 +1087,19 @@ if ($path === 'portal/events' && $method === 'GET') {
 
 if (preg_match('#^(admin|portal)/events/([a-f0-9-]+)/plan$#', $path, $m)) {
     require_db();
-    require_auth();
+    $session = $m[1] === 'admin' ? require_admin() : require_auth();
     $id = $m[2];
     $event = DJ_Database::get_event($id);
     if (!$event) json_error('Event not found', 404);
+
+    if ($session['user']['role'] !== 'admin') {
+        $access = DJ_ClientBooking::access($session['user'], $event);
+        if ($access !== 'planner') json_error('Planner access required', 403);
+        $step = DJ_ClientBooking::step($event, $access);
+        if ($step['stage'] !== 'planning') {
+            json_error('The planner opens after your contract is signed and your retainer is confirmed.', 403);
+        }
+    }
 
     $plans_table = DJ_Database::get_table_name('portal_plans');
 
@@ -879,11 +1117,13 @@ if (preg_match('#^(admin|portal)/events/([a-f0-9-]+)/plan$#', $path, $m)) {
         $plan['version'] = $row ? (int)$row['version'] : 0;
 
         // Fetch music requests for event
+        ensure_music_options();
         $reqs_table = DJ_Database::get_table_name('music_requests');
         $blocks_table = DJ_Database::get_table_name('music_request_blocks');
         $reqRows = DJ_Database::get_results(
             "SELECT r.*, 
-                    EXISTS(SELECT 1 FROM $blocks_table b WHERE b.event_id = r.event_id AND b.device_hash = r.device_hash AND b.blocked = 1) as requesterBlocked
+                    (SELECT COUNT(*) FROM " . DJ_Database::get_table_name('music_request_votes') . " v WHERE v.request_id = r.id) AS votes,
+                EXISTS(SELECT 1 FROM $blocks_table b WHERE b.event_id = r.event_id AND b.device_hash = r.device_hash AND b.blocked = 1) as requesterBlocked
              FROM $reqs_table r 
              WHERE r.event_id = ? 
              ORDER BY 
@@ -902,8 +1142,23 @@ if (preg_match('#^(admin|portal)/events/([a-f0-9-]+)/plan$#', $path, $m)) {
                 'version' => (int)$r['version'],
                 'createdAt' => $r['created_at'],
                 'updatedAt' => $r['updated_at'],
-                'requesterBlocked' => !empty($r['requesterBlocked'])
+                'requesterBlocked' => !empty($r['requesterBlocked']),
+            'votes' => (int)$r['votes']
             ];
+        }
+
+        $printPackage = [];
+        if ($m[1] === 'admin' && ($_GET['view'] ?? '') === 'playbook') {
+            $settingsTable = DJ_Database::get_table_name('music_request_settings');
+            $token = DJ_Database::get_var("SELECT token FROM $settingsTable WHERE event_id = ?", [$id]);
+            $qrImage = $token ? 'data:image/svg+xml;base64,' . base64_encode(dj_request_qr($baseUrl, $token)) : null;
+            $schoolInvoice = null;
+            if (($event['type'] ?? '') === 'School dance') {
+                require_once __DIR__ . '/SchoolInvoices.php';
+                [$invoiceTable] = dj_school_invoice_tables();
+                $schoolInvoice = dj_school_current_invoice($invoiceTable, $id);
+            }
+            $printPackage = ['printPackage' => ['schoolInvoice' => $schoolInvoice, 'requestQr' => $qrImage]];
         }
 
         json_response([
@@ -915,12 +1170,42 @@ if (preg_match('#^(admin|portal)/events/([a-f0-9-]+)/plan$#', $path, $m)) {
             ],
             'plan' => $plan,
             'musicRequests' => $musicRequests
-        ]);
+        ] + $printPackage);
     } elseif ($method === 'PUT') {
         $row = DJ_Database::get_row("SELECT * FROM $plans_table WHERE event_id = ?", [$id]);
         $oldVersion = $row ? (int)$row['version'] : 0;
         if (isset($input['version']) && (int)$input['version'] !== $oldVersion) {
             json_error('This planner changed. Reload before saving.', 409);
+        }
+
+        $weddingValues = $input['wedding']['values'] ?? [];
+        $hasWeddingMonogram = is_array($weddingValues) && array_key_exists('monogram', $weddingValues);
+        $monograms = array_intersect_key($input, ['monogram' => true]);
+        if ($hasWeddingMonogram) $monograms[] = $weddingValues['monogram'];
+        foreach ($monograms as $monogram) {
+            if ($monogram !== '') {
+                if (!is_string($monogram) || strlen($monogram) > 2796230
+                    || !preg_match('#^data:(image/(?:png|jpeg));base64,#D', $monogram, $format)) {
+                    json_error('Choose a PNG or JPG monogram up to 2 MB.', 422);
+                }
+                $image = base64_decode(substr($monogram, strlen($format[0])), true);
+                $info = $image === false ? false : @getimagesizefromstring($image);
+                if ($info === false || strlen($image) > 2097152 || $info['mime'] !== $format[1]
+                    || $info[0] > 4096 || $info[1] > 4096) {
+                    json_error('Choose a valid PNG or JPG monogram up to 2 MB and 4096 pixels per side.', 422);
+                }
+            }
+        }
+
+        if ($row) {
+            $previous = json_decode($row['body'], true);
+            if (is_array($input['wedding']['values'] ?? null) && is_array($previous['wedding']['values'] ?? null)) {
+                $input['wedding']['values'] += $previous['wedding']['values'];
+            }
+            if (!$hasWeddingMonogram && !array_key_exists('monogram', $input)) {
+                $monogram = $previous['monogram'] ?? $previous['wedding']['values']['monogram'] ?? null;
+                if ($monogram !== null) $input['monogram'] = $monogram;
+            }
         }
 
         $input['savedAt'] = DJ_Database::now();
@@ -981,6 +1266,19 @@ if (preg_match('#^admin/events/([a-f0-9-]+)/access$#', $path, $m)) {
     }
 }
 
+// Paper contract evidence is admin-only and stored in the database.
+require_once __DIR__ . '/PaperContracts.php';
+dj_paper_contract_route($path, $method, $input);
+
+// Manual event payment records for non-school bookings.
+require_once __DIR__ . '/EventPayments.php';
+dj_event_payment_route($path,$method,$input);
+
+// School business-office invoices and check payment lifecycle.
+require_once __DIR__ . '/SchoolInvoices.php';
+dj_school_portal_invoice_route($path, $method, $input);
+dj_school_invoice_route($path,$method,$input);
+
 // -------------------------------------------------------------
 // 4. CONTRACTS & SIGNATURES
 // -------------------------------------------------------------
@@ -995,7 +1293,10 @@ if (preg_match('#^(admin|portal)/events/([a-f0-9-]+)/contracts$#', $path, $m)) {
     $disclosure = 'Electronic signing is provided for your convenience. You may download a copy before and after signing.';
 
     if ($method === 'GET') {
-        require_auth();
+        $session = $m[1] === 'admin' ? require_admin() : require_auth();
+        $event = DJ_Database::get_event($id);
+        if (!$event) json_error('Event not found', 404);
+        if (!DJ_ClientBooking::access($session['user'], $event)) json_error('Contract access required', 403);
         $rows = DJ_Database::get_results(
             "SELECT * FROM $contracts_table WHERE event_id = ? ORDER BY revision DESC",
             [$id]
@@ -1028,6 +1329,7 @@ if (preg_match('#^(admin|portal)/events/([a-f0-9-]+)/contracts$#', $path, $m)) {
 
         json_response([
             'contracts' => $records,
+            'canSign' => DJ_ClientBooking::canSign($session['user'], $records[0] ?? null),
             'acceptance' => $acceptance,
             'disclosure' => $disclosure,
             'contacts' => $contacts,
@@ -1041,6 +1343,9 @@ if (preg_match('#^(admin|portal)/events/([a-f0-9-]+)/contracts$#', $path, $m)) {
         $terms = trim((string)($input['terms'] ?? ''));
         $signerEmail = strtolower(trim((string)($input['email'] ?? ($event['client']['email'] ?? ''))));
         $signerName = trim((string)($input['signerName'] ?? ($event['client']['name'] ?? '')));
+        if (!filter_var($signerEmail, FILTER_VALIDATE_EMAIL)) json_error('Choose a signer with a valid email address.', 422);
+        $deliveryMethod = (string)($input['deliveryMethod'] ?? 'electronic');
+        if (!in_array($deliveryMethod, ['electronic','paper'], true)) json_error('Choose an available signing method.', 422);
 
         $lastRev = DJ_Database::get_var("SELECT MAX(revision) FROM $contracts_table WHERE event_id = ?", [$id]);
         $newRev = (int)$lastRev + 1;
@@ -1048,6 +1353,7 @@ if (preg_match('#^(admin|portal)/events/([a-f0-9-]+)/contracts$#', $path, $m)) {
         $snapshot = [
             'signerName' => $signerName,
             'signerEmail' => $signerEmail,
+            'deliveryMethod' => $deliveryMethod,
             'event' => [
                 'name' => $event['name'],
                 'type' => $event['type'],
@@ -1075,6 +1381,13 @@ if (preg_match('#^(admin|portal)/events/([a-f0-9-]+)/contracts$#', $path, $m)) {
             'disclosure' => $disclosure
         ];
 
+        $school = ($event['type'] ?? '') === 'School dance';
+        $users = DJ_Database::get_table_name('users');
+        $schoolSigner = $school && $deliveryMethod === 'electronic'
+            ? DJ_Database::get_row("SELECT id,role FROM $users WHERE email = ?", [$signerEmail])
+            : null;
+        if ($schoolSigner && $schoolSigner['role'] !== 'client') json_error('Choose a client account as the school signer.', 422);
+
         $content = json_encode($snapshot);
         $contractId = DJ_Database::uuid();
         $contractHash = hash('sha256', $content);
@@ -1093,24 +1406,34 @@ if (preg_match('#^(admin|portal)/events/([a-f0-9-]+)/contracts$#', $path, $m)) {
             'created_at' => DJ_Database::now()
         ]);
 
-        // Automatically prepare invitations for signer
         $deliveries = [];
-        $token = DJ_Auth::create_invitation($id, $signerEmail, 'contract', $signerName);
-        $deliveries[] = [
-            'email' => $signerEmail,
-            'name' => $signerName,
-            'token' => $token,
-            'signer' => true,
-            'scope' => ($signerEmail === strtolower($event['client']['email'])) ? 'both' : 'contract'
-        ];
-
-        // Automatically dispatch invitation email to signer if mailer is active
         $emailSent = false;
-        if (DJ_Mailer::isConfigured()) {
-            $evName = $event['name'] ?? 'Your Upcoming Event';
-            $evDate = !empty($event['date']) ? date('F j, Y', strtotime($event['date'])) : 'TBD';
-            $mailRes = DJ_Mailer::sendClientInvitation($signerEmail, $signerName ?: 'Valued Client', $evName, $evDate, $token, 'contract');
-            $emailSent = !empty($mailRes['ok']);
+        if ($deliveryMethod === 'electronic') {
+            $scope = $school ? 'planner' : 'contract';
+            $portalBase = DJ_Mailer::portalBase();
+            $token = '';
+            if ($schoolSigner) {
+                DJ_Database::replace(DJ_Database::get_table_name('memberships'), ['user_id' => $schoolSigner['id'], 'event_id' => $id]);
+            } else {
+                $token = DJ_Auth::create_invitation($id, $signerEmail, $scope, $signerName);
+            }
+            $portalUrl = $portalBase . ($token ? '#invite/' . rawurlencode($token) : '#portal/' . rawurlencode($id));
+            $deliveries[] = [
+                'email' => $signerEmail,
+                'name' => $signerName,
+                'token' => $token,
+                'url' => $portalUrl,
+                'signer' => true,
+                'scope' => ($school || $signerEmail === strtolower($event['client']['email'])) ? 'both' : 'contract'
+            ];
+            if (empty($input['reviewEmail']) && DJ_Mailer::isConfigured()) {
+                $evDate = !empty($event['date']) ? date('F j, Y', strtotime($event['date'])) : 'TBD';
+                $mailRes = DJ_Mailer::sendClientInvitation(
+                    $signerEmail, $signerName ?: 'Valued Client', $event['name'] ?? 'Your Upcoming Event',
+                    $evDate, $token, $school ? 'school' : 'contract', $portalUrl
+                );
+                $emailSent = !empty($mailRes['ok']);
+            }
         }
 
         json_response([
@@ -1123,32 +1446,73 @@ if (preg_match('#^(admin|portal)/events/([a-f0-9-]+)/contracts$#', $path, $m)) {
     }
 }
 
-if (preg_match('#^portal/events/([a-f0-9-]+)/contracts/([a-f0-9-]+)/sign$#', $path, $m)) {
+if ($method === 'POST' && preg_match('#^portal/events/([a-f0-9-]+)/contracts/([a-f0-9-]+)/sign$#', $path, $m)) {
     require_db();
+    $session = require_auth();
+    if (empty($session['csrf']) || !hash_equals($session['csrf'], (string)($_SERVER['HTTP_X_CSRF_TOKEN'] ?? ''))) {
+        json_error('Session validation failed. Refresh and try again.', 403);
+    }
     $id = $m[1];
+    $event = DJ_Database::get_event($id);
+    if (!$event) json_error('Event not found', 404);
+    if (!DJ_ClientBooking::access($session['user'], $event)) json_error('Contract access required', 403);
     $contractId = $m[2];
     $contracts_table = DJ_Database::get_table_name('contracts');
     $signatures_table = DJ_Database::get_table_name('signatures');
 
-    $c = DJ_Database::get_row("SELECT * FROM $contracts_table WHERE id = ? AND event_id = ?", [$contractId, $id]);
-    if (!$c || $c['status'] !== 'Issued') {
+    $c = DJ_Database::get_row("SELECT * FROM $contracts_table WHERE event_id = ? ORDER BY revision DESC LIMIT 1", [$id]);
+    if (!$c || $c['id'] !== $contractId || $c['status'] !== 'Issued') {
         json_error('Contract is no longer awaiting signature', 409);
     }
-
-    $session = current_session();
+    $c['snapshot'] = json_decode($c['snapshot'], true) ?: [];
+    if (!DJ_ClientBooking::canSign($session['user'], $c)) json_error('Only the designated signer can sign this contract.', 403);
+    if (!is_string($input['hash'] ?? null) || !hash_equals($c['hash'], $input['hash'])) {
+        json_error('The contract has changed. Refresh to review the latest version.', 409);
+    }
+    $name = is_string($input['name'] ?? null) ? trim($input['name']) : '';
+    if ($name === '' || strlen($name) > 800 || ($input['agree'] ?? null) !== true
+        || ($input['electronicConsent'] ?? null) !== true || ($input['demoAcknowledged'] ?? null) !== true) {
+        json_error('Enter your name and confirm the signing statements.', 422);
+    }
+    if (($c['snapshot']['event']['type'] ?? '') === 'School dance'
+        && (empty($input['title']) || empty($input['organization']) || ($input['authority'] ?? null) !== true)) {
+        json_error('Enter your title and organization and confirm your signing authority.', 422);
+    }
     $signature = [
-        'name' => trim((string)($input['name'] ?? '')),
+        'method' => 'electronic',
+        'name' => $name,
         'email' => $session['user']['email'] ?? '',
         'signedAt' => DJ_Database::now(),
         'contractHash' => $c['hash']
     ];
 
-    DJ_Database::insert($signatures_table, [
-        'contract_id' => $contractId,
-        'body' => json_encode($signature)
-    ]);
+    if (($c['snapshot']['event']['type'] ?? '') === 'School dance') {
+        $signature['title'] = is_string($input['title']) ? trim($input['title']) : '';
+        $signature['organization'] = is_string($input['organization']) ? trim($input['organization']) : '';
+        if ($signature['title'] === '' || $signature['organization'] === ''
+            || strlen($signature['title']) > 800 || strlen($signature['organization']) > 1200) {
+            json_error('Enter a valid title and school organization.', 422);
+        }
+    }
 
-    DJ_Database::update($contracts_table, ['status' => 'Signed'], ['id' => $contractId]);
+    $pdo = DJ_Database::pdo();
+    $pdo->beginTransaction();
+    try {
+        $updated = DJ_Database::update($contracts_table, ['status' => 'Signed'], [
+            'id' => $contractId, 'event_id' => $id, 'status' => 'Issued'
+        ]);
+        if (!$updated) {
+            $pdo->rollBack();
+            json_error('Contract is no longer awaiting signature', 409);
+        }
+        if (!DJ_Database::insert($signatures_table, ['contract_id' => $contractId, 'body' => json_encode($signature, JSON_THROW_ON_ERROR)])) {
+            throw new RuntimeException('Signature could not be saved.');
+        }
+        $pdo->commit();
+    } catch (Throwable $error) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        json_error('Your signature could not be saved. Refresh and try again.', 500);
+    }
     json_response(['ok' => true]);
 }
 
@@ -1162,9 +1526,13 @@ if (preg_match('#^admin/events/([a-f0-9-]+)/contracts/([a-f0-9-]+)/void$#', $pat
     json_response(['ok' => true]);
 }
 
-if (preg_match('#^(admin|portal)/events/([a-f0-9-]+)/contracts/([a-f0-9-]+)/download$#', $path, $m)) {
+if ($method === 'GET' && preg_match('#^(admin|portal)/events/([a-f0-9-]+)/contracts/([a-f0-9-]+)/download$#', $path, $m)) {
     require_db();
+    $session = $m[1] === 'admin' ? require_admin() : require_auth();
     $id = $m[2];
+    $event = DJ_Database::get_event($id);
+    if (!$event) json_error('Event not found', 404);
+    if (!DJ_ClientBooking::access($session['user'], $event)) json_error('Contract access required', 403);
     $contractId = $m[3];
     $contracts_table = DJ_Database::get_table_name('contracts');
     $signatures_table = DJ_Database::get_table_name('signatures');
@@ -1199,106 +1567,222 @@ if (preg_match('#^(admin|portal)/events/([a-f0-9-]+)/contracts/([a-f0-9-]+)/down
 // 5. LIVE MUSIC / SONG REQUESTS (PUBLIC & BOOTH)
 // -------------------------------------------------------------
 
-if (preg_match('#^music/([a-f0-9]{64})$#', $path, $m)) {
+function ensure_music_options(): void {
+    DJ_RequestLifecycle::install();
+    $options = DJ_Database::get_table_name('music_request_options');
+    DJ_Database::pdo()->exec("CREATE TABLE IF NOT EXISTS $options (
+        event_id varchar(64) NOT NULL PRIMARY KEY,
+        show_approved tinyint NOT NULL DEFAULT 0
+    )");
+    $table = DJ_Database::get_table_name('music_request_votes');
+    DJ_Database::pdo()->exec("CREATE TABLE IF NOT EXISTS $table (
+        event_id varchar(64) NOT NULL,
+        request_id varchar(64) NOT NULL,
+        device_hash varchar(64) NOT NULL,
+        submission_key varchar(64) NOT NULL,
+        created_at datetime NOT NULL,
+        PRIMARY KEY (request_id, device_hash),
+        UNIQUE (event_id, submission_key)
+    )");
+}
+
+function music_school_event(array $event): bool {
+    return stripos($event['type'] ?? '', 'school') !== false
+        || in_array(strtolower($event['type'] ?? ''), ['prom', 'homecoming'], true);
+}
+
+if (preg_match('#^admin/events/([a-f0-9-]+)/music/kiosks$#', $path, $m) && $method === 'POST') {
     require_db();
-    $token = $m[1];
+    $admin = require_admin();
+    DJ_RequestKiosk::install();
+    DJ_RequestKiosk::admin($m[1], $input, $admin);
+}
+
+if (strncmp($path, 'kiosk/', 6) === 0) {
+    if (($_SERVER['HTTP_X_DJ_KIOSK'] ?? '') !== '1') json_error('Open the request kiosk page.', 403);
+    require_db();
+    DJ_RequestKiosk::install();
+    if ($path === 'kiosk/status' && $method === 'GET') DJ_RequestKiosk::status();
+    if ($path === 'kiosk/pair' && $method === 'POST') {
+        if ($protocol !== 'https://') json_error('The request kiosk requires HTTPS.', 403);
+        DJ_RequestKiosk::pair($input);
+    }
+    if ($path === 'kiosk/exit' && $method === 'POST') DJ_RequestKiosk::exit($input);
+    if ($path !== 'kiosk/requests' || $method !== 'POST') json_error('Unsupported kiosk request.', 405);
+}
+
+$fromKiosk = $path === 'kiosk/requests';
+if ($fromKiosk || preg_match('#^music/([a-f0-9]{64})$#', $path, $m)) {
+    require_db();
+    ensure_music_options();
+    $kiosk = $fromKiosk ? DJ_RequestKiosk::session() : null;
+    if ($fromKiosk && !DJ_RequestKiosk::usable($kiosk)) json_error('This kiosk is unavailable.', 423);
+    $token = $fromKiosk ? null : $m[1];
     $settings_table = DJ_Database::get_table_name('music_request_settings');
     $requests_table = DJ_Database::get_table_name('music_requests');
     $blocks_table = DJ_Database::get_table_name('music_request_blocks');
+    $votes_table = DJ_Database::get_table_name('music_request_votes');
+    $options_table = DJ_Database::get_table_name('music_request_options');
 
-    $s = DJ_Database::get_row("SELECT * FROM $settings_table WHERE token = ?", [$token]);
-    if (!$s) json_error('Song request link not available or event not found', 404);
-
-    $event = DJ_Database::get_event($s['event_id']);
-    $isOpen = !empty($s['enabled']) && !in_array($event['status'] ?? '', ['Canceled', 'Archived', 'Completed']);
+    $s = $fromKiosk
+        ? DJ_Database::get_row("SELECT * FROM $settings_table WHERE event_id = ?", [$kiosk['event_id']])
+        : DJ_Database::get_row("SELECT * FROM $settings_table WHERE token = ?", [$token]);
+    $event = $s ? DJ_Database::get_event($s['event_id']) : null;
+    if (!$event) json_error('Song request link not available or event not found', 404);
+    $eventId = $s['event_id'];
+    $lifecycle = DJ_RequestLifecycle::current($event, $s);
+    $deviceId = $method === 'GET' ? ($_SERVER['HTTP_X_REQUEST_DEVICE'] ?? '') : ($input['deviceId'] ?? '');
+    $deviceHash = is_string($deviceId) && preg_match('/^[a-zA-Z0-9-]{16,64}$/D', $deviceId)
+        ? hash('sha256', $eventId . ':' . $deviceId) : null;
+    $school = music_school_event($event);
+    $disclaimer = 'DJ Jesse B chooses which requests fit the event. Requests are not guaranteed.'
+        . ($school ? ' Clean edits only.' : '');
 
     if ($method === 'GET') {
-        json_response([
-            'event' => [
-                'name' => $event['name'],
-                'date' => $event['date'],
-                'type' => $event['type']
-            ],
-            'open' => $isOpen,
-            'tipLink' => $config['brand']['tip_link'] ?? '',
-            'disclaimer' => 'Every request helps shape the night! Requests aren’t guaranteed. The DJ will choose songs that fit the event and vibe.'
-        ]);
-    } elseif ($method === 'POST') {
-        if (!$isOpen) json_error('Song requests are paused for this event.', 423);
-
-        $title = trim((string)($input['title'] ?? ''));
-        $artist = trim((string)($input['artist'] ?? ''));
-        $key = trim((string)($input['key'] ?? ''));
-        $deviceId = trim((string)($input['deviceId'] ?? ''));
-
-        if (!$title || !$artist) {
-            json_error('Enter a song title and artist', 400);
-        }
-
-        $deviceHash = hash('sha256', $s['event_id'] . ':' . $deviceId);
-
-        // Check if requester is blocked
-        $isBlocked = DJ_Database::get_var(
-            "SELECT 1 FROM $blocks_table WHERE event_id = ? AND device_hash = ? AND blocked = 1",
-            [$s['event_id'], $deviceHash]
-        );
-        if ($isBlocked) {
-            json_error('Requests from this browser have been disabled for this event.', 403);
-        }
-
-        // Submission cooldown
-        $cooldown = (int)($config['security']['rate_limit_seconds'] ?? 15);
-        if ($cooldown < 1) $cooldown = 15;
-        $recent = DJ_Database::get_var(
-            "SELECT created_at FROM $requests_table WHERE event_id = ? AND device_hash = ? ORDER BY created_at DESC LIMIT 1",
-            [$s['event_id'], $deviceHash]
-        );
-        if ($recent && (time() - strtotime($recent)) < $cooldown) {
-            $left = $cooldown - (time() - strtotime($recent));
-            json_error(sprintf('Please wait %d seconds before sending another song.', max(1, $left)), 429);
-        }
-
-        // Hourly limit
-        $hourlyMax = (int)($config['security']['max_requests_hour'] ?? 30);
-        if ($hourlyMax > 0) {
-            $hourAgo = gmdate('Y-m-d H:i:s', time() - 3600);
-            $hourlyCount = DJ_Database::get_var(
-                "SELECT COUNT(*) FROM $requests_table WHERE event_id = ? AND device_hash = ? AND created_at >= ?",
-                [$s['event_id'], $deviceHash, $hourAgo]
+        $mine = $deviceHash ? DJ_Database::get_results(
+            "SELECT r.title, r.artist, r.status FROM $requests_table r
+             WHERE r.event_id = ? AND (r.device_hash = ? OR EXISTS
+                (SELECT 1 FROM $votes_table v WHERE v.request_id = r.id AND v.device_hash = ?))
+             ORDER BY r.created_at DESC", [$eventId, $deviceHash, $deviceHash]
+        ) : [];
+        $suggestions = [];
+        if ($lifecycle['state'] === 'active' && DJ_Database::get_var("SELECT show_approved FROM $options_table WHERE event_id = ?", [$eventId])) {
+            $suggestions = DJ_Database::get_results(
+                "SELECT r.id, r.title, r.artist, (SELECT COUNT(*) FROM $votes_table v WHERE v.request_id = r.id) AS votes
+                 FROM $requests_table r WHERE r.event_id = ? AND r.status = 'Approved'
+                 ORDER BY votes DESC, r.created_at ASC LIMIT 50", [$eventId]
             );
-            if ((int)$hourlyCount >= $hourlyMax) {
-                json_error('Hourly song request limit reached for this device. Enjoy the party!', 429);
+        }
+        json_response([
+            'suggestions' => $suggestions,
+            'school' => $school,
+            'event' => ['name' => $event['name'], 'date' => $event['date'], 'type' => $event['type']],
+            'open' => $lifecycle['state'] === 'active',
+            'state' => $lifecycle['state'],
+            'tipLink' => $config['brand']['tip_link'] ?? '',
+            'disclaimer' => $disclaimer,
+            'mine' => $mine
+        ]);
+    }
+    if ($method !== 'POST') json_error('Method not allowed', 405);
+
+    $title = trim(is_string($input['title'] ?? null) ? $input['title'] : '');
+    $artist = trim(is_string($input['artist'] ?? null) ? $input['artist'] : '');
+    $key = $input['key'] ?? '';
+    $voteFor = !$fromKiosk && is_string($input['voteFor'] ?? null) ? $input['voteFor'] : '';
+    if ($title === '' || $artist === '' || mb_strlen($title) > 160 || mb_strlen($artist) > 160) {
+        json_error('Enter a song title and artist, up to 160 characters each.', 400);
+    }
+    if ((!$fromKiosk && !$deviceHash) || !is_string($key) || !preg_match('/^[a-zA-Z0-9-]{16,64}$/D', $key)) {
+        json_error('Reload the event link and try again.', 400);
+    }
+    if ($fromKiosk) {
+        // A fresh submission represents a new student. Retries keep the same key.
+        $key = hash('sha256', 'kiosk:' . $kiosk['id'] . ':' . $key);
+        $deviceHash = hash('sha256', 'kiosk-submission:' . $key);
+    }
+
+    $pdo = DJ_Database::pdo();
+    $pdo->beginTransaction();
+    try {
+        // Serialize event writes so paired submissions cannot create two active copies.
+        $current = DJ_RequestKiosk::lockEvent($eventId);
+        $fail = static function(string $message, int $code) use ($pdo) {
+            $pdo->rollBack();
+            json_error($message, $code);
+        };
+        $finish = static function(string $id, bool $consolidated) use ($pdo, $disclaimer) {
+            $pdo->commit();
+            json_response(['ok' => true, 'reference' => $id, 'consolidated' => $consolidated, 'disclaimer' => $disclaimer]);
+        };
+        $lockedEvent = DJ_RequestLifecycle::lockedEvent($eventId);
+        if ($fromKiosk) {
+            $locked = DJ_RequestKiosk::session(true);
+            if (!DJ_RequestKiosk::usable($locked) || $locked['id'] !== $kiosk['id']) {
+                $fail('This kiosk is unavailable.', 423);
+            }
+        } elseif (!$current || $current['token'] !== $token) {
+            $fail('Scan the latest event QR code.', 404);
+        }
+        $existing = DJ_Database::get_var(
+            "SELECT id FROM $requests_table WHERE event_id = ? AND submission_key = ? AND device_hash = ?",
+            [$eventId, $key, $deviceHash]
+        );
+        if ($existing) $finish($existing, false);
+        $existingVote = DJ_Database::get_var(
+            "SELECT request_id FROM $votes_table WHERE event_id = ? AND submission_key = ? AND device_hash = ?",
+            [$eventId, $key, $deviceHash]
+        );
+        if ($existingVote) $finish($existingVote, true);
+        if (DJ_RequestLifecycle::current($lockedEvent, $current)['state'] !== 'active') {
+            $fail('This event is not accepting song requests right now.', 423);
+        }
+        if (DJ_Database::get_var("SELECT 1 FROM $blocks_table WHERE event_id = ? AND device_hash = ? AND blocked = 1", [$eventId, $deviceHash])) {
+            $fail('Requests from this browser have been disabled for this event.', 403);
+        }
+
+        $normalize = static fn(string $value): string => mb_strtolower(trim(preg_replace('/\\s+/u', ' ', $value)), 'UTF-8');
+        $match = null;
+        $active = DJ_Database::get_results(
+            "SELECT id, title, artist, device_hash, status FROM $requests_table
+             WHERE event_id = ? AND status IN ('Pending', 'Approved') ORDER BY created_at, id", [$eventId]
+        );
+        if ($voteFor && !DJ_Database::get_var("SELECT show_approved FROM $options_table WHERE event_id = ?", [$eventId])) {
+            $fail('Guest voting on approved songs is unavailable.', 409);
+        }
+        foreach ($active as $row) {
+            if ($voteFor && ($row['id'] !== $voteFor || $row['status'] !== 'Approved')) continue;
+            if ($normalize($row['title']) === $normalize($title) && $normalize($row['artist']) === $normalize($artist)) {
+                $match = $row;
+                break;
             }
         }
+        if ($voteFor && !$match) $fail('This song is no longer available to vote on.', 409);
+        if ($match && ($match['device_hash'] === $deviceHash || DJ_Database::get_var(
+            "SELECT 1 FROM $votes_table WHERE request_id = ? AND device_hash = ?", [$match['id'], $deviceHash]
+        ))) $finish($match['id'], true);
 
-        // Deduplication key
-        $existing = DJ_Database::get_row(
-            "SELECT id FROM $requests_table WHERE event_id = ? AND submission_key = ?",
-            [$s['event_id'], $key]
-        );
-        if ($existing) {
-            json_response(['ok' => true, 'reference' => $existing['id']]);
+        if (!$fromKiosk) {
+            $recent = DJ_Database::get_col(
+            "SELECT created_at FROM $requests_table WHERE event_id = ? AND device_hash = ? AND created_at >= ?
+             UNION ALL SELECT created_at FROM $votes_table WHERE event_id = ? AND device_hash = ? AND created_at >= ?",
+            [$eventId, $deviceHash, gmdate('Y-m-d H:i:s', time() - 3600),
+             $eventId, $deviceHash, gmdate('Y-m-d H:i:s', time() - 3600)]
+            );
+            $cooldown = (int)($config['security']['rate_limit_seconds'] ?? 15);
+            if ($cooldown < 1) $cooldown = 15;
+            if ($recent) {
+                $left = $cooldown - (time() - strtotime(max($recent) . ' UTC'));
+                if ($left > 0) $fail("Please wait $left seconds before sending another song.", 429);
+            }
+            $hourlyMax = (int)($config['security']['max_requests_hour'] ?? 30);
+            if ($hourlyMax > 0 && count($recent) >= $hourlyMax) $fail('Hourly song request limit reached for this device.', 429);
         }
 
-        $reqId = DJ_Database::uuid();
+        $now = DJ_Database::now();
+        $reqId = $match['id'] ?? DJ_Database::uuid();
+        if ($fromKiosk) {
+            DJ_Database::insert(DJ_RequestKiosk::sources(), ['request_id' => $reqId, 'submission_key' => $key]);
+        }
+        if ($match) {
+            DJ_Database::insert($votes_table, [
+                'event_id' => $eventId, 'request_id' => $match['id'], 'device_hash' => $deviceHash,
+                'submission_key' => $key, 'created_at' => $now
+            ]);
+            $finish($match['id'], true);
+        }
         DJ_Database::insert($requests_table, [
-            'id' => $reqId,
-            'event_id' => $s['event_id'],
-            'submission_key' => $key ?: DJ_Database::uuid(),
-            'title' => $title,
-            'artist' => $artist,
-            'status' => 'Pending',
-            'version' => 1,
-            'created_at' => DJ_Database::now(),
-            'updated_at' => DJ_Database::now(),
-            'device_hash' => $deviceHash
+            'id' => $reqId, 'event_id' => $eventId, 'submission_key' => $key,
+            'title' => $title, 'artist' => $artist, 'status' => 'Pending', 'version' => 1,
+            'created_at' => $now, 'updated_at' => $now, 'device_hash' => $deviceHash
         ]);
-
-        json_response([
-            'ok' => true,
-            'reference' => $reqId,
-            'disclaimer' => 'Your song request is with the DJ!'
-        ]);
+        $finish($reqId, false);
+    } catch (Throwable $error) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        if (in_array((string)$error->getCode(), ['23000', 'HY000'], true)) {
+            json_error('The request could not be saved. Please try again.', 409);
+        }
+        throw $error;
     }
 }
 
@@ -1306,6 +1790,7 @@ if ($path === 'admin/music/events' && $method === 'GET') {
     require_db();
     require_admin();
     $events = DJ_Database::get_all_events();
+    DJ_RequestLifecycle::install();
     $settings_table = DJ_Database::get_table_name('music_request_settings');
     $requests_table = DJ_Database::get_table_name('music_requests');
 
@@ -1318,13 +1803,16 @@ if ($path === 'admin/music/events' && $method === 'GET') {
             'Played' => (int)DJ_Database::get_var("SELECT COUNT(*) FROM $requests_table WHERE event_id = ? AND status = 'Played'", [$e['id']]),
             'Denied' => (int)DJ_Database::get_var("SELECT COUNT(*) FROM $requests_table WHERE event_id = ? AND status = 'Denied'", [$e['id']])
         ];
+        $state = DJ_RequestLifecycle::current($e, $s)['state'];
         $out[] = [
             'id' => $e['id'],
             'name' => $e['name'],
             'date' => $e['date'],
             'type' => $e['type'],
             'counts' => $counts,
-            'enabled' => !empty($s['enabled'])
+            'enabled' => $state === 'active',
+            'state' => $state,
+            'hasLink' => (bool)$s
         ];
     }
     json_response($out);
@@ -1332,7 +1820,7 @@ if ($path === 'admin/music/events' && $method === 'GET') {
 
 if (preg_match('#^admin/events/([a-f0-9-]+)/music$#', $path, $m)) {
     require_db();
-    require_admin();
+    $admin = require_admin();
     $id = $m[1];
     $event = DJ_Database::get_event($id);
     if (!$event) json_error('Event not found', 404);
@@ -1341,33 +1829,89 @@ if (preg_match('#^admin/events/([a-f0-9-]+)/music$#', $path, $m)) {
     $requests_table = DJ_Database::get_table_name('music_requests');
     $blocks_table = DJ_Database::get_table_name('music_request_blocks');
 
+    ensure_music_options();
+    DJ_RequestKiosk::install();
     $s = DJ_Database::get_row("SELECT * FROM $settings_table WHERE event_id = ?", [$id]);
 
+    $options_table = DJ_Database::get_table_name('music_request_options');
+    if (!in_array($method, ['GET', 'POST'], true)) json_error('Method not allowed', 405);
     if ($method === 'POST') {
+        if (!hash_equals($admin['csrf'], $_SERVER['HTTP_X_CSRF_TOKEN'] ?? '')) json_error('Reload the request desk and try again.', 403);
         $action = $input['action'] ?? '';
-        $token = $s ? $s['token'] : bin2hex(random_bytes(32));
-        if ($action === 'rotate') {
-            $token = bin2hex(random_bytes(32));
+        if ($action === 'open') $action = $s ? 'resume' : 'setup';
+        if (!in_array($action, ['setup', 'resume', 'pause', 'end', 'extend', 'schedule', 'rotate', 'preferences'], true)) {
+            json_error('Invalid request setting.', 400);
         }
-        $enabled = ($action === 'open') ? 1 : (($action === 'pause') ? 0 : ($s['enabled'] ?? 1));
 
-        if ($s) {
-            DJ_Database::update($settings_table, [
-                'token' => $token,
-                'enabled' => $enabled,
-                'version' => (int)$s['version'] + 1
-            ], ['event_id' => $id]);
-        } else {
-            DJ_Database::insert($settings_table, [
-                'event_id' => $id,
-                'token' => $token,
-                'enabled' => 1,
-                'version' => 1
-            ]);
+        $pdo = DJ_Database::pdo();
+        $pdo->beginTransaction();
+        try {
+            $s = DJ_RequestKiosk::lockEvent($id);
+            $event = DJ_RequestLifecycle::lockedEvent($id);
+            $fail = static function(string $message, int $code = 409) use ($pdo): void {
+                $pdo->rollBack();
+                json_error($message, $code);
+            };
+            if (!$event) $fail('Event not found.', 404);
+            if ((int)($input['version'] ?? 0) !== (int)($s['version'] ?? 1)) {
+                $fail('Settings changed. Check the latest state and retry.');
+            }
+            if (!$s && !in_array($action, ['setup', 'schedule'], true)) $fail('Create the event link first.');
+            $override = DJ_RequestLifecycle::settings($id);
+            $now = time();
+            $lifecycle = DJ_RequestLifecycle::status($event, $s, $override, $now);
+            $state = $lifecycle['state'];
+            if ($lifecycle['terminal'] || ($s && $state === 'archived')) $fail('This request session has ended.');
+            if ($lifecycle['ended'] && in_array($action, ['pause', 'resume', 'extend', 'schedule', 'end'], true)) {
+                $fail('Requests were ended for this event.');
+            }
+            $enabled = (int)($s['enabled'] ?? 1);
+            $token = (!$s || $action === 'rotate') ? bin2hex(random_bytes(32)) : $s['token'];
+            if ($action === 'pause' || $action === 'resume') {
+                if ($state === 'closed') $fail('Extend the cutoff before resuming requests.');
+                $enabled = $action === 'resume' ? 1 : 0;
+            } elseif ($action === 'end') {
+                $override['ended_at'] = min($now, $lifecycle['cutoffAt'] ?? $now);
+            } elseif ($action === 'extend') {
+                $minutes = $input['minutes'] ?? null;
+                if (!is_int($minutes) || $minutes < 1 || $minutes > 240) $fail('Choose 1 to 240 minutes.', 400);
+                if ($lifecycle['cutoffAt'] === null) $fail('Set an event schedule before extending requests.');
+                $override['extension_minutes'] = (int)($override['extension_minutes'] ?? 0) + $minutes
+                    + (int)ceil(max(0, $now - $lifecycle['cutoffAt']) / 60);
+            } elseif ($action === 'schedule') {
+                $timezone = $input['timezone'] ?? '';
+                $zone = is_string($timezone) ? DJ_RequestLifecycle::timezone($timezone ?: ($event['timezone'] ?? 'America/New_York')) : null;
+                if (!$zone) $fail('Enter a valid timezone, such as America/New_York.', 400);
+                $override['timezone'] = $timezone ?: null;
+                $override['extension_minutes'] = 0;
+                foreach (['start' => 'start_at', 'cutoff' => 'cutoff_at'] as $field => $column) {
+                    $value = $input[$field] ?? '';
+                    $override[$column] = is_string($value) && $value !== '' ? DJ_RequestLifecycle::timestamp($value, $zone) : null;
+                    if ($value !== '' && $override[$column] === null) $fail('Enter valid local request times.', 400);
+                }
+                $candidate = DJ_RequestLifecycle::status($event, $s, $override, $now);
+                if ($candidate['cutoffAt'] === null && (isset($override['start_at']) || isset($override['cutoff_at']))) {
+                    $fail('Request cutoff must be after the start time.', 400);
+                }
+            }
+            if (in_array($action, ['end', 'extend', 'schedule'], true)) {
+                DJ_Database::replace(DJ_RequestLifecycle::table(), array_merge($override, ['event_id' => $id]));
+            }
+            if ($action === 'preferences') {
+                DJ_Database::replace($options_table, ['event_id' => $id, 'show_approved' => !empty($input['showApproved']) ? 1 : 0]);
+            }
+            $values = ['token' => $token, 'enabled' => $enabled, 'version' => $s ? (int)$s['version'] + 1 : 1];
+            if ($s) DJ_Database::update($settings_table, $values, ['event_id' => $id]);
+            else DJ_Database::insert($settings_table, $values + ['event_id' => $id]);
+            $pdo->commit();
+        } catch (Throwable $error) {
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            throw $error;
         }
         $s = DJ_Database::get_row("SELECT * FROM $settings_table WHERE event_id = ?", [$id]);
     }
 
+    $lifecycle = DJ_RequestLifecycle::current($event, $s);
     $guestUrl = $s ? "{$baseUrl}/#music/{$s['token']}" : null;
 
     $counts = [
@@ -1379,7 +1923,10 @@ if (preg_match('#^admin/events/([a-f0-9-]+)/music$#', $path, $m)) {
 
     // Get all requests
     $reqRows = DJ_Database::get_results(
-        "SELECT r.*, 
+        "SELECT r.*,
+                (SELECT COUNT(*) FROM " . DJ_RequestKiosk::sources() . " k WHERE k.request_id = r.id) AS kiosk_count,
+                EXISTS(SELECT 1 FROM " . DJ_RequestKiosk::sources() . " k WHERE k.request_id = r.id AND k.submission_key = r.submission_key) AS kiosk_origin,
+                (SELECT COUNT(*) FROM " . DJ_Database::get_table_name('music_request_votes') . " v WHERE v.request_id = r.id) AS votes,
                 EXISTS(SELECT 1 FROM $blocks_table b WHERE b.event_id = r.event_id AND b.device_hash = r.device_hash AND b.blocked = 1) as requesterBlocked
          FROM $requests_table r 
          WHERE r.event_id = ? 
@@ -1399,7 +1946,10 @@ if (preg_match('#^admin/events/([a-f0-9-]+)/music$#', $path, $m)) {
             'version' => (int)$r['version'],
             'createdAt' => $r['created_at'],
             'updatedAt' => $r['updated_at'],
-            'requesterBlocked' => !empty($r['requesterBlocked'])
+            'requesterBlocked' => !empty($r['requesterBlocked']),
+            'votes' => (int)$r['votes'],
+            'kioskCount' => (int)$r['kiosk_count'],
+            'kioskOrigin' => (bool)$r['kiosk_origin']
         ];
     }
 
@@ -1411,19 +1961,55 @@ if (preg_match('#^admin/events/([a-f0-9-]+)/music$#', $path, $m)) {
             'type' => $event['type']
         ],
         'config' => [
-            'enabled' => !empty($s['enabled']),
+            'enabled' => $lifecycle['state'] === 'active',
+            'paused' => $s && empty($s['enabled']),
+            'lifecycle' => $lifecycle,
             'url' => $guestUrl,
+            'showApproved' => (bool)DJ_Database::get_var("SELECT show_approved FROM $options_table WHERE event_id = ?", [$id]),
             'version' => (int)($s['version'] ?? 1)
         ],
         'requests' => $requests,
+        'kiosks' => DJ_RequestKiosk::summaries($id),
         'counts' => $counts
     ]);
+}
+
+if (preg_match('#^admin/events/([a-f0-9-]+)/music/reset$#', $path, $m) && $method === 'POST') {
+    require_db();
+    $admin = require_admin();
+    if (!hash_equals($admin['csrf'], $_SERVER['HTTP_X_CSRF_TOKEN'] ?? '')) json_error('Reload the request desk and try again.', 403);
+    if (($input['confirm'] ?? false) !== true) json_error('Confirm that you want to reset the request list.');
+    $id = $m[1];
+    if (!DJ_Database::get_event($id)) json_error('Event not found', 404);
+    ensure_music_options();
+    DJ_RequestKiosk::install();
+    $requests = DJ_Database::get_table_name('music_requests');
+    $pdo = DJ_Database::pdo();
+    $pdo->beginTransaction();
+    try {
+        DJ_RequestLifecycle::guardHistory($id, DJ_RequestKiosk::lockEvent($id));
+        foreach (['music_request_history', 'music_kiosk_submissions'] as $name) {
+            $table = DJ_Database::get_table_name($name);
+            DJ_Database::query("DELETE FROM $table WHERE request_id IN (SELECT id FROM $requests WHERE event_id = ?)", [$id]);
+        }
+        foreach (['music_request_votes', 'music_request_blocks', 'music_requests'] as $name) {
+            DJ_Database::delete(DJ_Database::get_table_name($name), ['event_id' => $id]);
+        }
+        $pdo->commit();
+        json_response(['ok' => true]);
+    } catch (Throwable $error) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        throw $error;
+    }
 }
 
 if (preg_match('#^admin/events/([a-f0-9-]+)/music/requests/([a-f0-9-]+)$#', $path, $m)) {
     require_db();
     require_admin();
     $id = $m[1];
+    if ($method !== 'PUT') json_error('Method not allowed', 405);
+    ensure_music_options();
+    DJ_RequestKiosk::install();
     $requestId = $m[2];
     $requests_table = DJ_Database::get_table_name('music_requests');
     $blocks_table = DJ_Database::get_table_name('music_request_blocks');
@@ -1436,6 +2022,18 @@ if (preg_match('#^admin/events/([a-f0-9-]+)/music/requests/([a-f0-9-]+)$#', $pat
     $actorId = $session['user']['email'] ?? 'admin';
 
     if (isset($input['action']) && in_array($input['action'], ['block', 'unblock'])) {
+        $pdo = DJ_Database::pdo();
+        $pdo->beginTransaction();
+        DJ_RequestLifecycle::guardHistory($id, DJ_RequestKiosk::lockEvent($id));
+        if (!DJ_Database::get_var("SELECT 1 FROM $requests_table WHERE id = ? AND event_id = ?", [$requestId, $id])) {
+            $pdo->rollBack();
+            json_error('Request not found', 404);
+        }
+        $kioskSources = DJ_RequestKiosk::sources();
+        if (DJ_Database::get_var("SELECT 1 FROM $kioskSources WHERE request_id = ? AND submission_key = ?", [$requestId, $row['submission_key']])) {
+            $pdo->rollBack();
+            json_error('Use the kiosk controls to pause or revoke a kiosk.', 409);
+        }
         $blocked = ($input['action'] === 'block') ? 1 : 0;
         DJ_Database::replace($blocks_table, [
             'event_id' => $id,
@@ -1450,13 +2048,23 @@ if (preg_match('#^admin/events/([a-f0-9-]+)/music/requests/([a-f0-9-]+)$#', $pat
             'actor_id' => $actorId,
             'changed_at' => DJ_Database::now()
         ]);
+        $pdo->commit();
     } elseif (isset($input['status'])) {
         $status = trim((string)$input['status']);
-        DJ_Database::update($requests_table, [
+        if (!in_array($status, ['Pending', 'Approved', 'Played', 'Denied'], true)) json_error('Invalid request status.', 400);
+        if ((int)($input['version'] ?? 0) !== (int)$row['version']) json_error('This song changed. Check the queue and try again.', 409);
+        $pdo = DJ_Database::pdo();
+        $pdo->beginTransaction();
+        DJ_RequestLifecycle::guardHistory($id, DJ_RequestKiosk::lockEvent($id));
+        $changed = DJ_Database::update($requests_table, [
             'status' => $status,
             'version' => (int)$row['version'] + 1,
             'updated_at' => DJ_Database::now()
-        ], ['id' => $requestId]);
+        ], ['id' => $requestId, 'version' => $row['version']]);
+        if (!$changed) {
+            $pdo->rollBack();
+            json_error('This song changed. Check the queue and try again.', 409);
+        }
 
         DJ_Database::insert($history_table, [
             'request_id' => $row['id'],
@@ -1464,6 +2072,7 @@ if (preg_match('#^admin/events/([a-f0-9-]+)/music/requests/([a-f0-9-]+)$#', $pat
             'actor_id' => $actorId,
             'changed_at' => DJ_Database::now()
         ]);
+        $pdo->commit();
     }
 
     $counts = [
@@ -1474,7 +2083,10 @@ if (preg_match('#^admin/events/([a-f0-9-]+)/music/requests/([a-f0-9-]+)$#', $pat
     ];
 
     $reqRows = DJ_Database::get_results(
-        "SELECT r.*, 
+        "SELECT r.*,
+                (SELECT COUNT(*) FROM " . DJ_RequestKiosk::sources() . " k WHERE k.request_id = r.id) AS kiosk_count,
+                EXISTS(SELECT 1 FROM " . DJ_RequestKiosk::sources() . " k WHERE k.request_id = r.id AND k.submission_key = r.submission_key) AS kiosk_origin,
+                (SELECT COUNT(*) FROM " . DJ_Database::get_table_name('music_request_votes') . " v WHERE v.request_id = r.id) AS votes,
                 EXISTS(SELECT 1 FROM $blocks_table b WHERE b.event_id = r.event_id AND b.device_hash = r.device_hash AND b.blocked = 1) as requesterBlocked
          FROM $requests_table r 
          WHERE r.event_id = ? 
@@ -1494,7 +2106,10 @@ if (preg_match('#^admin/events/([a-f0-9-]+)/music/requests/([a-f0-9-]+)$#', $pat
             'version' => (int)$r['version'],
             'createdAt' => $r['created_at'],
             'updatedAt' => $r['updated_at'],
-            'requesterBlocked' => !empty($r['requesterBlocked'])
+            'requesterBlocked' => !empty($r['requesterBlocked']),
+            'votes' => (int)$r['votes'],
+            'kioskCount' => (int)$r['kiosk_count'],
+            'kioskOrigin' => (bool)$r['kiosk_origin']
         ];
     }
 
@@ -1504,8 +2119,14 @@ if (preg_match('#^admin/events/([a-f0-9-]+)/music/requests/([a-f0-9-]+)$#', $pat
     ]);
 }
 
+function dj_request_qr(string $baseUrl, string $token): string {
+    return DJ_QRCode::svg("{$baseUrl}/#music/{$token}", 320, 4);
+}
+
 if (preg_match('#^admin/events/([a-f0-9-]+)/music/qr$#', $path, $m)) {
     require_db();
+    require_admin();
+    if ($method !== 'GET') json_error('Method not allowed', 405);
     $id = $m[1];
     $settings_table = DJ_Database::get_table_name('music_request_settings');
     $s = DJ_Database::get_row("SELECT * FROM $settings_table WHERE event_id = ?", [$id]);
@@ -1513,8 +2134,7 @@ if (preg_match('#^admin/events/([a-f0-9-]+)/music/qr$#', $path, $m)) {
         json_error('QR not available', 404);
     }
 
-    $guestUrl = "{$baseUrl}/#music/{$s['token']}";
-    $svg = DJ_QRCode::svg($guestUrl, 320, 3);
+    $svg = dj_request_qr($baseUrl, $s['token']);
 
     header('Content-Type: image/svg+xml');
     header('Content-Disposition: inline; filename="event-music-qr.svg"');
@@ -1529,7 +2149,15 @@ if (preg_match('#^admin/events/([a-f0-9-]+)/music/qr$#', $path, $m)) {
 function synthesize_quote(array $body): array {
     $type = $body['type'] ?? 'Wedding';
     $guests = (int)($body['guests'] ?? 120);
-    $total = (float)($body['quote']['total'] ?? ($body['amount'] ?? ($type === 'Corporate' ? 2200 : ($type === 'School dance' ? 1800 : 2500))));
+    $legacyPrivateQuote = $type === 'Private party' && ($body['quote']['catalogVersion'] ?? '') === '2026-11-private-v3';
+    $selection = is_array($body['selection'] ?? null) ? $body['selection'] : (is_array($body['quote']['selection'] ?? null) ? $body['quote']['selection'] : []);
+    $privateHours = (float)($selection['djHours'] ?? 4);
+    if (!is_finite($privateHours) || $privateHours < 0 || $privateHours > 24) $privateHours = 4;
+    $privateHours = round($privateHours * 2) / 2;
+    $privateTotal = min(4, $privateHours) * 200 + max(0, $privateHours - 4) * 300;
+    $hasSavedQuote = is_array($body['quote'] ?? null) && !empty($body['quote']['catalogVersion']) && !$legacyPrivateQuote;
+    $total = (float)(($legacyPrivateQuote ? null : ($body['quote']['total'] ?? null)) ?? ($body['amount'] ?? ($type === 'Corporate' ? 2200 : ($type === 'School dance' ? 1800 : 800))));
+    if ($type === 'Private party' && (!$hasSavedQuote || $legacyPrivateQuote)) $total = $privateTotal;
 
     if ($type === 'Wedding') {
         return [
@@ -1622,24 +2250,36 @@ function synthesize_quote(array $body): array {
             'coverageHours' => 4
         ];
     } else {
+        $privateEvent = $type === 'Private party';
+        $hours = $privateEvent ? $privateHours : 4;
+        $firstHours = min(4, $hours);
+        $extraHours = max(0, $hours - 4);
+        $items = [];
+        if ($privateEvent) {
+            if ($firstHours > 0) $items[] = ['name' => 'DJ Jesse B. DJ and MC service', 'quantity' => $firstHours, 'unitPrice' => 200, 'total' => $firstHours * 200];
+            if ($extraHours > 0) $items[] = ['name' => 'Additional DJ time booked in advance', 'quantity' => $extraHours * 2, 'unitPrice' => 150, 'total' => $extraHours * 300];
+        } else {
+            $items[] = ['name' => 'DJ Jesse B. DJ and MC service', 'quantity' => 4, 'unitPrice' => round($total / 4, 2), 'total' => $total];
+        }
         return [
-            'catalogVersion' => '2026-11-private-v3',
+            'catalogVersion' => $privateEvent ? '2026-12-private-v10' : '2026-11-private-v3',
             'selection' => [
                 'id' => ($type === 'Corporate' ? 'corporate' : 'private'),
                 'guestCount' => $guests,
-                'djHours' => 4,
-                'lighting' => 'none',
-                'glow' => false,
-                'bubbles' => false,
-                'haze' => false,
-                'additionalSound' => false,
-                'extraSubwoofers' => 0
+                'djHours' => $hours,
+                'basicLighting' => $privateEvent,
+                'lighting' => $selection['lighting'] ?? 'none',
+                'glow' => !empty($selection['glow']),
+                'bubbles' => !empty($selection['bubbles']),
+                'haze' => !empty($selection['haze']),
+                'additionalSound' => !empty($selection['additionalSound']),
+                'extraSubwoofers' => (int)($selection['extraSubwoofers'] ?? 0)
             ],
             'package' => [
                 'id' => ($type === 'Corporate' ? 'corporate' : 'private'),
                 'name' => ($type === 'Corporate' ? 'Corporate event à la carte services' : 'Private event à la carte services'),
                 'price' => $total,
-                'hours' => 4,
+                'hours' => $hours,
                 'features' => [
                     'DJ Jesse B. as your DJ and MC',
                     'Premium sound system',
@@ -1647,15 +2287,16 @@ function synthesize_quote(array $body): array {
                     'Custom DJ booth'
                 ]
             ],
-            'items' => [
-                ['name' => 'DJ Jesse B. DJ and MC service', 'quantity' => 4, 'unitPrice' => round($total / 4, 2), 'total' => $total]
-            ],
+            'items' => $items,
             'total' => $total,
-            'coverageHours' => 4,
+            'coverageHours' => $hours,
             'soundCapacityNotice' => ''
         ];
     }
 }
+
+require_once __DIR__ . '/InquiryReview.php';
+require_once __DIR__ . '/InquiryReceipt.php';
 
 if ($path === 'intake/requests' && $method === 'POST') {
     require_db();
@@ -1667,22 +2308,137 @@ if ($path === 'intake/requests' && $method === 'POST') {
         json_response(['reference' => $existing['id'], 'status' => 'Awaiting admin review']);
     }
 
-    if (empty($input['quote'])) {
+    unset($input['inquiryHistory'], $input['informationRequest'], $input['travelReview'], $input['holdUntil'], $input['declineResponse']);
+    $input = array_replace($input, DJ_InquiryReview::details($input));
+    $type = $input['type'] ?? 'Wedding';
+    $sendReceipt = is_string($type) && isset(DJ_InquiryReceipt::EVENT_LABELS[$type]);
+    if ($sendReceipt) {
+        $email = is_string($input['email'] ?? null) ? trim($input['email']) : '';
+        if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            json_error('Enter a valid email address.', 422, 'email');
+        }
+        $input['email'] = $email;
+        $requiredNames = ['name' => 'contact name'];
+        if ($type === 'School dance' || $type === 'Corporate') {
+            $requiredNames['organization'] = $type === 'School dance' ? 'school or organization' : 'company or organization';
+        }
+        foreach ($requiredNames as $field => $label) {
+            $value = is_string($input[$field] ?? null) ? trim($input[$field]) : '';
+            if ($value === '' || !preg_match('/^.{1,300}$/usD', $value)) {
+                json_error("Enter your $label (up to 300 characters).", 422, $field);
+            }
+            $input[$field] = preg_replace('/\s+/u', ' ', $value);
+        }
+        $requestedDate = preg_match('/^\d{4}-\d{2}-\d{2}$/D', $input['date'])
+            ? DateTimeImmutable::createFromFormat('!Y-m-d', $input['date'])
+            : false;
+        if (!$requestedDate || $requestedDate->format('Y-m-d') !== $input['date']) {
+            json_error('Enter a valid event date.', 422, 'date');
+        }
+        $guests = filter_var($input['guests'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => 100000]]);
+        if ($guests === false) {
+            json_error('Enter the expected number of guests.', 422, 'guests');
+        }
+        $input['guests'] = $guests;
+        if (($input['demo'] ?? false) !== true) {
+            json_error('Confirm that your event details are accurate.', 422, 'demo');
+        }
+    }
+
+    if (empty($input['quote']) || !is_array($input['quote'])) {
         $input['quote'] = synthesize_quote($input);
     }
 
     $id = DJ_Database::uuid();
-    DJ_Database::insert($reqs_table, [
-        'id' => $id,
-        'submission_key' => $key,
-        'body' => json_encode($input),
-        'state' => 'Pending',
-        'event_id' => null,
-        'version' => 1,
-        'created_at' => DJ_Database::now()
-    ]);
+    try {
+        DJ_Database::insert($reqs_table, [
+            'id' => $id,
+            'submission_key' => $key,
+            'body' => json_encode($input, JSON_THROW_ON_ERROR),
+            'state' => DJ_InquiryReview::missing($input) ? 'Pending' : 'Ready for review',
+            'event_id' => null,
+            'version' => 1,
+            'created_at' => DJ_Database::now()
+        ]);
+    } catch (PDOException $error) {
+        // Another copy of this submission may have saved while validation was running.
+        if ((string)$error->getCode() === '23000') {
+            $existing = DJ_Database::get_row("SELECT id FROM $reqs_table WHERE submission_key = ?", [$key]);
+            if ($existing) {
+                json_response(['reference' => $existing['id'], 'status' => 'Awaiting admin review']);
+            }
+        }
+        throw $error;
+    }
 
-    json_response(['reference' => $id, 'status' => 'Awaiting admin review']);
+    $response = ['reference' => $id, 'status' => 'Awaiting admin review'];
+    if ($sendReceipt) {
+        $response['receiptEmailAccepted'] = false;
+        try {
+            $response['receiptEmailAccepted'] = DJ_InquiryReceipt::send($id, $type, $input);
+        } catch (Throwable $error) {
+            error_log('Inquiry receipt error for ' . $id . ' (' . get_class($error) . ')');
+        }
+        if (!$response['receiptEmailAccepted']) {
+            error_log('Inquiry receipt was not accepted for ' . $id);
+        }
+    }
+    json_response($response);
+}
+
+if (preg_match('#^intake/requests/([a-f0-9-]+)/details$#D', $path, $match) && $method === 'POST') {
+    require_db();
+    $table = DJ_Database::get_table_name('booking_requests');
+    $row = DJ_Database::get_row("SELECT * FROM $table WHERE id = ?", [$match[1]]);
+    $body = json_decode($row['body'] ?? '', true) ?: [];
+    $request = $body['informationRequest'] ?? [];
+    $token = $input['token'] ?? '';
+    if (($row['state'] ?? '') !== 'Awaiting information' || !is_string($token) ||
+        !preg_match('/^[a-f0-9]{64}$/D', $token) || ($request['expiresAt'] ?? 0) <= time() ||
+        !hash_equals($request['tokenHash'] ?? '', hash('sha256', $token))) {
+        json_error('This update link is invalid or has expired. Contact DJ Jesse B for a new link.', 404);
+    }
+    if (!empty($input['preview'])) json_response(DJ_InquiryReview::details($body));
+    $body = array_replace($body, DJ_InquiryReview::details(array_replace($body, $input)));
+    unset($body['informationRequest'], $body['travelReview']);
+    $body = DJ_InquiryReview::audit($body, 'Customer updated details', 'Customer');
+    $state = DJ_InquiryReview::missing($body) ? 'Pending' : 'Ready for review';
+    if (!DJ_Database::update($table, ['body' => json_encode($body, JSON_THROW_ON_ERROR), 'state' => $state, 'version' => (int)$row['version'] + 1], ['id' => $row['id'], 'version' => $row['version']])) {
+        json_error('This inquiry changed. Contact DJ Jesse B for a new link.', 409);
+    }
+    json_response(['message' => 'Your information was saved for DJ review.']);
+}
+
+// Same-day commitments are treated conservatively: without reliable setup/travel
+// times, a different event on the date is not proof that the slot is free.
+function request_availability(array $request, string $requestId, array $events, array $pending): array {
+    $date = $request['date'] ?? '';
+    $conflicts = [];
+    $otherRequests = [];
+    if (!$date || !preg_match('/^\d{4}-\d{2}-\d{2}$/', $date)) {
+        return ['level' => 'review', 'events' => [], 'requests' => [], 'reasons' => ['A valid event date is required.']];
+    }
+    foreach ($events as $event) {
+        if (($event['date'] ?? '') !== $date || in_array($event['status'] ?? '', ['Canceled', 'Archived'], true)) continue;
+        $conflicts[] = [
+            'name' => $event['name'] ?? 'Existing event',
+            'status' => $event['status'] ?? 'Unknown',
+            'startTime' => $event['startTime'] ?? '',
+            'endTime' => $event['endTime'] ?? ''
+        ];
+    }
+    foreach ($pending as $row) {
+        if ($row['id'] === $requestId || !in_array($row['state'], ['Pending', 'Ready for review', 'Awaiting information', 'Approved for contract', 'Preliminarily approved'], true)) continue;
+        $body = json_decode($row['body'], true) ?: [];
+        if (($body['date'] ?? '') === $date) {
+            $holdUntil = $row['state'] === 'Preliminarily approved' && !empty($body['holdUntil']) && strtotime($body['holdUntil']) > time() ? $body['holdUntil'] : null;
+            $otherRequests[] = ['name' => $body['name'] ?? 'Other inquiry', 'holdUntil' => $holdUntil];
+        }
+    }
+    $reasons = [];
+    if ($conflicts) $reasons[] = 'Existing event on this date; verify commitments, setup and travel.';
+    if ($otherRequests) $reasons[] = 'Another pending inquiry requests this date.';
+    return ['level' => $reasons ? 'review' : 'available', 'events' => $conflicts, 'requests' => $otherRequests, 'reasons' => $reasons];
 }
 
 if ($path === 'admin/requests' && $method === 'GET') {
@@ -1690,10 +2446,13 @@ if ($path === 'admin/requests' && $method === 'GET') {
     require_admin();
     $reqs_table = DJ_Database::get_table_name('booking_requests');
     $rows = DJ_Database::get_results("SELECT * FROM $reqs_table ORDER BY created_at DESC");
+    $eventsForReview = DJ_Database::get_all_events();
     $results = [];
     foreach ($rows as $r) {
         $b = json_decode($r['body'], true) ?: [];
-        if (empty($b['quote']) || empty($b['quote']['package'])) {
+        unset($b['informationRequest']);
+        $legacyPrivateQuote = ($b['type'] ?? '') === 'Private party' && ($b['quote']['catalogVersion'] ?? '') === '2026-11-private-v3';
+        if (empty($b['quote']) || empty($b['quote']['package']) || $legacyPrivateQuote) {
             $b['quote'] = synthesize_quote($b);
         }
 
@@ -1703,7 +2462,7 @@ if ($path === 'admin/requests' && $method === 'GET') {
             $workflow = [
                 'stage' => ($ev && ($ev['status'] ?? '') === 'Confirmed') ? 'Confirmed booking' : 'Awaiting contract & retainer',
                 'depositReceived' => (float)($ev['depositReceived'] ?? 0),
-                'planningUnlocked' => ($ev && ($ev['contractStatus'] ?? '') === 'Signed')
+                'planningUnlocked' => ($ev && DJ_ClientBooking::step($ev, 'planner')['stage'] === 'planning' && ($ev['contractStatus'] ?? '') === 'Signed')
             ];
         }
 
@@ -1714,19 +2473,23 @@ if ($path === 'admin/requests' && $method === 'GET') {
             'phone' => $b['phone'] ?? ($b['clientPhone'] ?? ''),
             'venue' => $b['venue'] ?? '',
             'notes' => $b['notes'] ?? ($b['message'] ?? ''),
-            'state' => $r['state'],
+            'state' => $r['state'] === 'Pending' && !DJ_InquiryReview::missing($b) ? 'Ready for review' : $r['state'],
+            'missingDetails' => DJ_InquiryReview::missing($b),
+            'travelSettings' => DJ_InquiryReview::settings($config),
             'eventId' => $r['event_id'],
             'version' => (int)$r['version'],
             'createdAt' => $r['created_at'],
             'workflow' => $workflow
+            ,'availability' => request_availability($b, $r['id'], $eventsForReview, $rows)
         ]);
     }
     json_response($results);
 }
 
-if (preg_match('#^admin/requests/([a-f0-9-]+)/(approve|decline|response)$#', $path, $m)) {
+if ($method === 'POST' && preg_match('#^admin/requests/([a-f0-9-]+)/(approve|prepare-contract|reopen|withdraw|revise-quote|decline|response|request-information|details|travel-preview)$#', $path, $m)) {
     require_db();
-    require_admin();
+    $admin = require_admin();
+    if (!hash_equals((string)$admin['csrf'], (string)($_SERVER['HTTP_X_CSRF_TOKEN'] ?? ''))) json_error('Refresh and try again.', 403);
     $id = $m[1];
     $action = $m[2];
     $reqs_table = DJ_Database::get_table_name('booking_requests');
@@ -1735,14 +2498,96 @@ if (preg_match('#^admin/requests/([a-f0-9-]+)/(approve|decline|response)$#', $pa
     if (!$row) json_error('Request not found', 404);
 
     $b = json_decode($row['body'], true) ?: [];
+    if (($b['type'] ?? '') === 'Private party' && ($b['quote']['catalogVersion'] ?? '') === '2026-11-private-v3') {
+        $b['quote'] = synthesize_quote($b);
+    }
+    $active = in_array($row['state'], ['Pending', 'Ready for review', 'Awaiting information'], true) && empty($row['event_id']);
+    if ((int)($input['version'] ?? 0) !== (int)$row['version']) json_error('This inquiry changed. Refresh the list.', 409);
+    $actor = (string)($admin['user']['id'] ?? 'Admin');
+    $approvedForContract = in_array($row['state'], ['Approved for contract', 'Preliminarily approved'], true) && empty($row['event_id']);
+    $saveInquiry = function (array $body, string $state) use ($reqs_table, $id, $row): void {
+        if (!DJ_Database::update($reqs_table, ['body' => json_encode($body, JSON_THROW_ON_ERROR), 'state' => $state, 'version' => (int)$row['version'] + 1], ['id' => $id, 'version' => $row['version']])) {
+            json_error('This inquiry changed. Refresh the list.', 409);
+        }
+    };
 
+    if ($action === 'travel-preview') {
+        if (!$active) json_error('Only an open inquiry can be reviewed here.', 409);
+        json_response(DJ_InquiryReview::travel($b, $input, DJ_InquiryReview::settings($config)));
+    }
+
+    if (in_array($action, ['reopen', 'withdraw', 'revise-quote'], true)) {
+        if (!$approvedForContract && !($action === 'revise-quote' && $active) &&
+            !($action === 'reopen' && in_array($row['state'], ['Declined', 'Withdrawn'], true) && empty($row['event_id']))) {
+            json_error('This action requires an inquiry without a booking or contract.', 409);
+        }
+        $reason = is_string($input['reason'] ?? null) ? trim($input['reason']) : '';
+        if ($reason === '' || strlen($reason) > 1000) json_error('Enter a reason of up to 1,000 characters.', 422);
+        if ($action === 'revise-quote') {
+            $amount = filter_var($input['amount'] ?? null, FILTER_VALIDATE_FLOAT);
+            if ($amount === false || !is_finite($amount) || $amount < 0 || $amount > 1000000 || round($amount, 2) !== $amount) {
+                json_error('Enter a valid quote total with up to two decimal places.', 422);
+            }
+            $quote = $b['quote'] ?? synthesize_quote($b);
+            $previous = (float)($quote['total'] ?? 0);
+            $adjustment = round($amount - $previous, 2);
+            if ($adjustment != 0) $quote['items'][] = ['name' => 'Quote adjustment', 'quantity' => 1, 'unitPrice' => $adjustment, 'total' => $adjustment];
+            $quote['total'] = $amount;
+            $b['quote'] = $quote;
+            $reason = number_format($previous, 2) . ' → ' . number_format($amount, 2) . '. ' . $reason;
+        }
+        unset($b['informationRequest'], $b['travelReview'], $b['holdUntil']);
+        $labels = ['reopen' => 'Reopened', 'withdraw' => 'Approval withdrawn', 'revise-quote' => 'Quote revised'];
+        $saveInquiry(DJ_InquiryReview::audit($b, $labels[$action], $actor, $reason),
+            $action === 'withdraw' ? 'Withdrawn' : (DJ_InquiryReview::missing($b) ? 'Pending' : 'Ready for review'));
+        json_response(['message' => $labels[$action] . '.']);
+    }
+
+    if ($action === 'request-information' || $action === 'details') {
+        if (!$active) json_error('Only an open inquiry can be updated here.', 409);
+        if ($action === 'request-information') {
+            $token = bin2hex(random_bytes(32));
+            $b['informationRequest'] = ['tokenHash' => hash('sha256', $token), 'expiresAt' => time() + 7 * 86400];
+            $state = 'Awaiting information';
+            $b = DJ_InquiryReview::audit($b, 'Prepared information request', $actor);
+        } else {
+            $b = array_replace($b, DJ_InquiryReview::details(array_replace($b, $input)));
+            unset($b['informationRequest'], $b['travelReview']);
+            $state = DJ_InquiryReview::missing($b) ? 'Pending' : 'Ready for review';
+            $b = DJ_InquiryReview::audit($b, 'Admin updated details', $actor);
+        }
+        $saveInquiry($b, $state);
+        json_response(['token' => $token ?? null, 'message' => $action === 'request-information' ? 'Update link created.' : 'Inquiry details saved.']);
+    }
     if ($action === 'approve') {
+        if (!$active) json_error('This request has already been reviewed. Refresh the list.', 409);
+        $missing = DJ_InquiryReview::missing($b);
+        $travel = DJ_InquiryReview::travel($b, is_array($input['travel'] ?? null) ? $input['travel'] : [], DJ_InquiryReview::settings($config));
+        if ($missing) json_error('Required details are missing: ' . implode(', ', $missing) . '. Request the missing information before approving.', 422);
+        if ($travel['lodging'] === 'Decline') json_error('Use Decline request to record this lodging decision.', 422);
+        $availability = request_availability($b, $id, DJ_Database::get_all_events(), DJ_Database::get_results("SELECT * FROM $reqs_table WHERE state IN ('Pending', 'Ready for review', 'Awaiting information', 'Approved for contract', 'Preliminarily approved')"));
+        if ($availability['level'] !== 'available' && empty($input['acknowledgeReview'])) {
+            json_error('Availability review is required before approving this date. Refresh and review the conflicts.', 409);
+        }
+        unset($b['informationRequest'], $b['holdUntil']);
+        $b['travelReview'] = $travel;
+        $saveInquiry(DJ_InquiryReview::audit($b, 'Request approved', $actor), 'Approved for contract');
+        json_response(['message' => 'Request approved. Prepare the contract when you are ready. The date is not confirmed until the contract is signed and the retainer is paid.']);
+    } elseif ($action === 'prepare-contract') {
+        if (!$approvedForContract) json_error('Admin approval is required before preparing the contract.', 409);
+        if (!empty($b['holdUntil']) && strtotime($b['holdUntil']) <= time()) json_error('The hold has expired. Reopen and review the inquiry.', 409);
+        if (DJ_InquiryReview::missing($b)) json_error('Complete the venue and schedule before preparing a contract. Reopen the inquiry to edit details.', 422);
+        $availability = request_availability($b, $id, DJ_Database::get_all_events(), DJ_Database::get_results("SELECT * FROM $reqs_table WHERE state IN ('Pending', 'Ready for review', 'Awaiting information', 'Approved for contract', 'Preliminarily approved')"));
+        if ($availability['level'] !== 'available' && empty($input['acknowledgeReview'])) json_error('Review the current availability warnings first.', 409);
         $eventInput = [
             'name' => ($b['name'] ?? 'Client') . ' • ' . ($b['type'] ?? 'Event'),
             'type' => $b['type'] ?? 'Wedding',
             'date' => $b['date'] ?? '',
             'status' => 'Tentative',
             'venue' => $b['venue'] ?? '',
+            'address' => $b['address'] ?? '',
+            'startTime' => $b['startTime'] ?? '',
+            'endTime' => $b['endTime'] ?? '',
             'client' => [
                 'name' => $b['name'] ?? '',
                 'email' => $b['email'] ?? '',
@@ -1751,14 +2596,35 @@ if (preg_match('#^admin/requests/([a-f0-9-]+)/(approve|decline|response)$#', $pa
             ],
             'amount' => (float)($b['quote']['total'] ?? 1800),
             'subtotal' => (float)($b['quote']['total'] ?? 1800),
-            'depositRequired' => 250,
+            'depositRequired' => (function () use ($b, $config) {
+                $total = max(0, (float)($b['quote']['total'] ?? 1800));
+                $brand = $config['brand'] ?? [];
+                $flat = max(0, (float)($brand['standard_deposit'] ?? 250));
+                $percent = round($total * max(0, (float)($brand['deposit_percent'] ?? 20)) / 100, 2);
+                $mode = $brand['deposit_mode'] ?? 'higher';
+                return $mode === 'percent' ? $percent : ($mode === 'flat' ? $flat : max($flat, $percent));
+            })(),
             'notes' => 'Website intake booking: ' . ($b['notes'] ?? '')
         ];
-        $saved = DJ_Database::save_event($eventInput);
-        DJ_Database::update($reqs_table, [
+        unset($b['holdUntil']);
+        $b = DJ_InquiryReview::audit($b, 'Opened tentative booking for contract preparation', $actor);
+        $pdo = DJ_Database::pdo();
+        $pdo->beginTransaction();
+        try {
+        if (!DJ_Database::update($reqs_table, [
+            'body' => json_encode($b, JSON_THROW_ON_ERROR),
             'state' => 'Approved',
-            'event_id' => $saved['id']
-        ], ['id' => $id]);
+            'version' => (int)$row['version'] + 1
+        ], ['id' => $id, 'version' => $row['version']])) {
+            $pdo->rollBack();
+            json_error('This inquiry changed. Refresh the list.', 409);
+        }
+        $saved = DJ_Database::save_event($eventInput);
+        if (empty($saved['id'])) {
+            $pdo->rollBack();
+            json_error($saved['error'] ?? 'Could not create the tentative event.', $saved['code'] ?? 422);
+        }
+        DJ_Database::update($reqs_table, ['event_id' => $saved['id']], ['id' => $id]);
 
         $workflows_table = DJ_Database::get_table_name('booking_workflows');
         DJ_Database::replace($workflows_table, [
@@ -1768,16 +2634,31 @@ if (preg_match('#^admin/requests/([a-f0-9-]+)/(approve|decline|response)$#', $pa
         ]);
 
         $token = DJ_Auth::create_invitation($saved['id'], $saved['client']['email'], 'planner', $saved['client']['name']);
+        $pdo->commit();
+        } catch (Throwable $error) {
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            throw $error;
+        }
         json_response([
             'eventId' => $saved['id'],
             'token' => $token,
-            'message' => 'Date approved.'
+            'message' => 'Tentative booking created for contract preparation.'
         ]);
-    } elseif ($action === 'decline') {
-        DJ_Database::update($reqs_table, ['state' => 'Declined'], ['id' => $id]);
-        json_response(['ok' => true, 'message' => 'Request declined.']);
-    } elseif ($action === 'response') {
-        json_response(['ok' => true]);
+    } elseif ($action === 'decline' || $action === 'response') {
+        if (($action === 'decline' && !$active) || ($action === 'response' && $row['state'] !== 'Declined')) {
+            json_error('This inquiry is no longer eligible for this action.', 409);
+        }
+        $reason = ($input['reason'] ?? '') === 'travel' ? 'travel' : 'unavailable';
+        $subject = is_string($input['subject'] ?? null) ? trim($input['subject']) : '';
+        $responseBody = is_string($input['body'] ?? null) ? trim($input['body']) : '';
+        if ($subject === '' || strlen($subject) > 300 || preg_match('/[\r\n]/', $subject) || $responseBody === '' || strlen($responseBody) > 8000) {
+            json_error('Enter a single-line subject and a response of up to 8,000 characters.', 422);
+        }
+        unset($b['informationRequest']);
+        $b['declineResponse'] = ['reason' => $reason, 'to' => $b['email'] ?? $b['clientEmail'] ?? '', 'subject' => $subject,
+            'body' => $responseBody, 'offerPartner' => !empty($input['offerPartner']), 'offerAlternateDate' => !empty($input['offerAlternateDate'])];
+        $saveInquiry(DJ_InquiryReview::audit($b, $action === 'decline' ? 'Declined' : 'Decline response edited', $actor, $reason), 'Declined');
+        json_response(['ok' => true, 'message' => $action === 'decline' ? 'Inquiry declined. Response draft saved.' : 'Response draft saved.']);
     }
 }
 
@@ -1853,7 +2734,7 @@ if (preg_match('#^admin/events/([a-f0-9-]+)/followups$#', $path, $m)) {
     json_response([
         'settings' => $settings,
         'drafts' => $drafts,
-        'closeouts' => []
+        'closeouts' => array_reverse(DJ_Database::get_event($id, true)['_closeouts'] ?? [])
     ]);
 }
 
@@ -1883,14 +2764,29 @@ if (preg_match('#^admin/events/([a-f0-9-]+)/followups/([a-f0-9-]+)$#', $path, $m
 
 if (preg_match('#^admin/events/([a-f0-9-]+)/close$#', $path, $m)) {
     require_db();
-    require_admin();
+    $session = require_admin();
+    if ($method !== 'POST') json_error('Use POST to close an event.', 405);
+    if (empty($session['csrf']) || !hash_equals($session['csrf'], (string)($_SERVER['HTTP_X_CSRF_TOKEN'] ?? ''))) {
+        json_error('Session validation failed. Refresh and try again.', 403);
+    }
     $id = $m[1];
+    $status = $input['status'] ?? 'Completed';
+    if (!in_array($status, ['Canceled', 'Archived', 'Completed'], true)) json_error('Choose a valid close-out status.', 422);
+    $version = $input['version'] ?? null;
+    if (!is_int($version) || $version < 1) json_error('Reload this booking before closing it.', 422);
+    $reason = $input['reason'] ?? '';
+    if (!is_string($reason) || mb_strlen($reason) > 1000) json_error('Enter a close-out note of up to 1,000 characters.', 422);
+
     $event = DJ_Database::get_event($id);
     if (!$event) json_error('Event not found', 404);
-
-    $event['status'] = $input['status'] ?? 'Completed';
-    $saved = DJ_Database::save_event($event, $id);
-    json_response($saved);
+    $event['status'] = $status;
+    $event['version'] = $version;
+    $saved = DJ_RequestLifecycle::saveBooking($event, $id, [
+        'status' => $status, 'reason' => trim($reason), 'at' => gmdate(DATE_ATOM),
+    ]);
+    if (isset($saved['error'])) json_error($saved['error'], $saved['code'] ?? 400);
+    if (empty($saved['id'])) json_error('The saved booking could not be loaded. Refresh to verify its status.', 500);
+    json_response(['event' => $saved, 'calendarSync' => DJ_GoogleCalendar::onEventSaved($saved)]);
 }
 
 // -------------------------------------------------------------
@@ -1948,13 +2844,23 @@ function get_stripe_data(string $eventId): array {
 
 if (preg_match('#^(admin|portal)/events/([a-f0-9-]+)/stripe$#', $path, $m)) {
     require_db();
-    require_auth();
+    $session = $m[1] === 'admin' ? require_admin() : require_auth();
     $id = $m[2];
     $event = DJ_Database::get_event($id);
     if (!$event) json_error('Event not found', 404);
 
     if ($method === 'GET') {
-        json_response(get_stripe_data($id));
+        if ($session['user']['role'] !== 'admin') {
+            $access = DJ_ClientBooking::access($session['user'], $event);
+            if ($access !== 'planner') json_error('Payment access required', 403);
+            if (DJ_ClientBooking::step($event, $access)['stage'] === 'contract') {
+                json_error('The retainer is available after your contract is signed.', 403);
+            }
+        }
+        $data = get_stripe_data($id);
+        $data['retainerCheckout'] = DJ_RetainerCheckout::available($config['stripe'] ?? []);
+        $data['event'] = ['paid' => $event['paid'] ?? 0, 'depositReceived' => $event['depositReceived'] ?? 0];
+        json_response($data);
     } elseif ($method === 'POST') {
         require_admin();
         $kind = $input['kind'] ?? 'retainer';
@@ -1990,7 +2896,10 @@ if (preg_match('#^admin/events/([a-f0-9-]+)/stripe/([^/]+)/([^/]+)$#', $path, $m
 
     $invoices_table = DJ_Database::get_table_name('stripe_invoices');
     if ($action === 'void') {
-        DJ_Database::update($invoices_table, ['status' => 'void'], ['id' => $invoiceId]);
+        $row = DJ_Database::get_row("SELECT kind FROM $invoices_table WHERE id = ? AND event_id = ?", [$invoiceId, $id]);
+        if (!$row) json_error('Invoice not found.', 404);
+        if ($row['kind'] === 'retainer_checkout') json_error('Manage this Checkout payment in Stripe.', 409);
+        DJ_Database::update($invoices_table, ['status' => 'void'], ['id' => $invoiceId, 'event_id' => $id]);
         json_response(['ok' => true]);
     }
     json_response(['ok' => true]);
@@ -2000,18 +2909,34 @@ if (preg_match('#^admin/events/([a-f0-9-]+)/stripe/([^/]+)/([^/]+)$#', $path, $m
 // 9. DEMO DATA RESET & SEED CONTROLS
 // -------------------------------------------------------------
 
+if ($path === 'admin/clear-staging-event-data' && $method === 'POST') {
+    if (strtolower($_SERVER['HTTP_HOST'] ?? '') !== 'staging.music-matters.me') {
+        json_error('This action is available only on Staging.', 404);
+    }
+    require_db();
+    $session = require_admin();
+    if (empty($session['csrf']) || !hash_equals($session['csrf'], (string)($_SERVER['HTTP_X_CSRF_TOKEN'] ?? ''))) {
+        json_error('Session validation failed. Refresh and try again.', 403);
+    }
+    if (($input['confirm'] ?? false) !== true) {
+        json_error('Confirm that you want to clear Staging event data.', 422);
+    }
+    DJ_Database::clear_staging_event_data();
+    json_response(['ok' => true, 'message' => 'Staging event data cleared. Your setup and admin sign-in are ready to use.']);
+}
+
 if ($path === 'admin/clear-demo' && $method === 'POST') {
     require_db();
     require_admin();
     DJ_Database::clear_sample_data();
-    json_response(['ok' => true, 'message' => 'Sample data cleared cleanly.']);
+    json_response(['ok' => true, 'message' => 'Sample events and requests removed.']);
 }
 
 if ($path === 'admin/seed-demo' && $method === 'POST') {
     require_db();
     require_admin();
     DJ_Database::seed_initial_data(true);
-    json_response(['ok' => true, 'message' => 'Demo events and requests restored successfully.']);
+    json_response(['ok' => true, 'message' => 'Sample events and requests are ready.']);
 }
 
 if ($path === 'admin/reset-desk' && $method === 'POST') {
@@ -2020,13 +2945,7 @@ if ($path === 'admin/reset-desk' && $method === 'POST') {
 
     $wipeTables = !empty($input['wipe_data']);
     if ($wipeTables) {
-        DJ_Database::clear_sample_data();
-        try {
-            $users_table = DJ_Database::get_table_name('users');
-            $sessions_table = DJ_Database::get_table_name('sessions');
-            DJ_Database::pdo()->exec("DELETE FROM $sessions_table");
-            DJ_Database::pdo()->exec("DELETE FROM $users_table");
-        } catch (\Throwable $e) {}
+        DJ_Database::wipe_all_data();
     }
 
     $resetConfig = $config;

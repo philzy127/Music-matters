@@ -33,6 +33,24 @@ class DJ_Mailer {
         return true;
     }
 
+    public static function sendDeskDraft(string $to, string $subject, string $body, string $requestId, array $attachments): array {
+        if ((self::$config['provider'] ?? 'resend') !== 'resend' || !self::isConfigured()) {
+            return ['ok' => false, 'error' => 'Enable and configure Resend in Desk Settings, or copy the draft for manual sending.'];
+        }
+
+        $host = strtolower(explode(':', $_SERVER['HTTP_HOST'] ?? '', 2)[0]);
+        if (!in_array($host, ['staging.music-matters.me', 'music-matters.me', 'www.music-matters.me'], true)) {
+            return ['ok' => false, 'error' => 'Email delivery is disabled on this host.'];
+        }
+
+        $html = nl2br(htmlspecialchars($body, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'));
+        return self::send($to, $subject, $html, [
+            'text' => $body,
+            'attachments' => $attachments,
+            'idempotency_key' => 'desk-draft/' . $requestId,
+        ]);
+    }
+
     /**
      * Get sender email address
      */
@@ -66,6 +84,14 @@ class DJ_Mailer {
      * @return array ['ok' => bool, 'id' => ?string, 'error' => ?string]
      */
     public static function send($to, string $subject, string $html, array $options = []): array {
+        $host = strtolower(explode(':', $_SERVER['HTTP_HOST'] ?? '', 2)[0]);
+        $redirect = !empty($options['customer_message']) && str_starts_with($host, 'staging.');
+        if ($redirect) {
+            $to = trim((string)(self::$config['recipient_override'] ?? self::$config['staging_test_inbox'] ?? ''));
+            if (!filter_var($to, FILTER_VALIDATE_EMAIL)) {
+                return ['ok' => false, 'error' => 'Staging has no valid test inbox.'];
+            }
+        }
         $toAddresses = is_array($to) ? array_values(array_filter(array_map('trim', $to))) : [trim((string)$to)];
         $toAddresses = array_filter($toAddresses, function($e) {
             return filter_var($e, FILTER_VALIDATE_EMAIL) !== false;
@@ -85,19 +111,19 @@ class DJ_Mailer {
 
         // Include admin copy if configured
         $bcc = [];
-        if (!empty(self::$config['admin_copy']) && !empty(self::$config['admin_email'])) {
+        if (!$redirect && !empty(self::$config['admin_copy']) && !empty(self::$config['admin_email'])) {
             $adminEmail = trim(self::$config['admin_email']);
             if (!in_array(strtolower($adminEmail), array_map('strtolower', $toAddresses), true)) {
                 $bcc[] = $adminEmail;
             }
         }
-        if (!empty($options['bcc'])) {
+        if (!$redirect && !empty($options['bcc'])) {
             $extraBcc = is_array($options['bcc']) ? $options['bcc'] : [$options['bcc']];
             $bcc = array_merge($bcc, $extraBcc);
         }
 
         if ($provider === 'resend') {
-            return self::sendViaResend($toAddresses, $subject, $html, $plainText, $replyTo, $bcc);
+            return self::sendViaResend($toAddresses, $subject, $html, $plainText, $replyTo, $bcc, $options);
         }
 
         return self::sendViaPhpMail($toAddresses, $subject, $html, $plainText, $replyTo);
@@ -106,7 +132,7 @@ class DJ_Mailer {
     /**
      * Deliver email using the Resend HTTPS REST API
      */
-    private static function sendViaResend(array $to, string $subject, string $html, string $plainText, string $replyTo, array $bcc): array {
+    private static function sendViaResend(array $to, string $subject, string $html, string $plainText, string $replyTo, array $bcc, array $options): array {
         $apiKey = trim(self::$config['api_key'] ?? '');
         if (empty($apiKey)) {
             return ['ok' => false, 'error' => 'Resend API key is missing. Enter your key (re_...) in Desk Settings.'];
@@ -135,6 +161,17 @@ class DJ_Mailer {
         if (!empty($bcc)) {
             $payload['bcc'] = array_values(array_unique($bcc));
         }
+        if (!empty($options['attachments'])) {
+            $payload['attachments'] = $options['attachments'];
+        }
+        $headers = [
+            'Authorization: Bearer ' . $apiKey,
+            'Content-Type: application/json',
+            'User-Agent: DJ-Live-Request-Desk/2026',
+        ];
+        if (!empty($options['idempotency_key'])) {
+            $headers[] = 'Idempotency-Key: ' . $options['idempotency_key'];
+        }
 
         $ch = curl_init('https://api.resend.com/emails');
         $jsonPayload = json_encode($payload);
@@ -145,11 +182,7 @@ class DJ_Mailer {
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_TIMEOUT        => 20,
             CURLOPT_CONNECTTIMEOUT => 10,
-            CURLOPT_HTTPHEADER     => [
-                'Authorization: Bearer ' . $apiKey,
-                'Content-Type: application/json',
-                'User-Agent: DJ-Live-Request-Desk/2026',
-            ],
+            CURLOPT_HTTPHEADER     => $headers,
             CURLOPT_SSL_VERIFYPEER => true,
         ]);
 
@@ -278,13 +311,23 @@ class DJ_Mailer {
     /**
      * Send client invitation link for planning & contract portal
      */
-    public static function sendClientInvitation(string $toEmail, string $clientName, string $eventName, string $eventDate, string $token, string $scope = 'both', ?string $baseUrl = null): array {
-        $brandName = self::getFromName();
-        $portalUrl = ($baseUrl ?: 'https://music-matters.me/dj-desk/') . '?token=' . urlencode($token);
+    public static function portalBase(): string {
+        $host = strtolower((string)($_SERVER['HTTP_HOST'] ?? ''));
+        return $host === 'staging.music-matters.me'
+            ? 'https://staging.music-matters.me/dj-desk/'
+            : 'https://music-matters.me/dj-desk/';
+    }
 
-        $scopeDesc = ($scope === 'contract')
-            ? 'review and sign your event agreement'
-            : 'access your event planning timeline, music request list, and agreement';
+    public static function sendClientInvitation(string $toEmail, string $clientName, string $eventName, string $eventDate, string $token, string $scope = 'both', ?string $portalUrl = null): array {
+        $brandName = self::getFromName();
+        $portalUrl = $portalUrl ?: self::portalBase() . '#invite/' . rawurlencode($token);
+        $accessLabel = $token ? 'Private invitation (valid for 24 hours)' : 'Use your existing client account';
+
+        $scopeDesc = match ($scope) {
+            'school' => 'sign your event agreement, prepare an invoice for the school business office, and start planning',
+            'contract' => 'review and sign your event agreement',
+            default => 'access your event planning timeline, music request list, and agreement',
+        };
 
         $body = "
             <h2 style=\"margin:0 0 16px;color:#ffffff;font-size:22px;\">Welcome, " . htmlspecialchars($clientName) . "! 🎧</h2>
@@ -303,12 +346,12 @@ class DJ_Mailer {
                     </tr>
                     <tr>
                         <td style=\"padding:6px 0;\"><strong style=\"color:#b6ff35;\">Access Link:</strong></td>
-                        <td style=\"padding:6px 0;color:#94a3b8;\">One-click secure link (valid for 24 hours)</td>
+                        <td style=\"padding:6px 0;color:#94a3b8;\">" . htmlspecialchars($accessLabel) . "</td>
                     </tr>
                 </table>
             </div>
             <p style=\"font-size:14px;line-height:1.5;color:#cbd5e1;margin-bottom:24px;\">
-                Click the button below to enter your private event planner:
+                Click below to open your private client portal:
             </p>
         ";
 
@@ -319,7 +362,41 @@ class DJ_Mailer {
             $portalUrl
         );
 
-        return self::send($toEmail, "Your Event Portal Access - {$eventName} ({$brandName})", $html);
+        return self::send($toEmail, "Your Event Portal Access - {$eventName} ({$brandName})", $html, ['customer_message' => true]);
+    }
+
+    /**
+     * Send a message submitted from an authenticated client event portal
+     */
+    public static function sendPortalMessage(string $toEmail, string $senderEmail, string $eventName, string $eventDate, string $message): array {
+        $clean = static fn(string $value): string => htmlspecialchars($value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        $eventName = trim(str_replace(["\r", "\n"], ' ', $eventName));
+        $safeMessage = nl2br($clean($message));
+        $body = '
+            <h2 style="margin:0 0 16px;color:#ffffff;font-size:22px;">New Event Portal Message</h2>
+            <p style="font-size:15px;line-height:1.6;color:#cbd5e1;">A client sent you a message from their private event portal.</p>
+            <div style="background:#121812;border:1px solid #33422f;border-radius:8px;padding:16px 20px;margin-bottom:20px;color:#e2e8f0;">
+                <p><strong style="color:#b6ff35;">Event:</strong> ' . $clean($eventName) . '</p>
+                <p><strong style="color:#b6ff35;">Date:</strong> ' . $clean($eventDate ?: 'Not set') . '</p>
+                <p><strong style="color:#b6ff35;">Client account:</strong> <a href="mailto:' . $clean($senderEmail) . '" style="color:#b6ff35;">' . $clean($senderEmail) . '</a></p>
+            </div>
+            <div style="background:#182017;border-left:3px solid #b6ff35;padding:16px 20px;border-radius:0 8px 8px 0;color:#e2e8f0;line-height:1.6;">
+                <strong style="color:#ffffff;display:block;margin-bottom:8px;">Message</strong>' . $safeMessage . '
+            </div>
+            <p style="font-size:13px;color:#94a3b8;">Reply to this email to respond to the client.</p>
+        ';
+        $html = self::wrapBrandedTemplate(
+            'New Event Portal Message',
+            $body,
+            'Open DJ Desk',
+            self::portalBase()
+        );
+        $plain = "New Event Portal Message\nEvent: {$eventName}\nDate: " . ($eventDate ?: 'Not set') . "\nClient account: {$senderEmail}\n\n{$message}";
+        return self::send($toEmail, "Event Portal Message - {$eventName}", $html, [
+            'text' => $plain,
+            'reply_to' => $senderEmail,
+            'customer_message' => true
+        ]);
     }
 
     /**

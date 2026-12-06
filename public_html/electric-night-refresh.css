@@ -12,8 +12,9 @@ header.site-header{max-width:1280px;display:grid;grid-template-columns:auto minm
 .site-header .desktop-nav a{color:#d5ddd0;font-size:13px;font-weight:700;transition:color .2s}
 .site-header .desktop-nav a:hover{color:var(--lime)}
 .site-header .header-actions{display:flex;align-items:center;gap:12px}
-.site-header .header-actions>.header-login{grid-column:auto;justify-self:auto;padding:11px 16px;font-size:12px;border-radius:6px}
-.site-header .header-actions>.primary{grid-column:auto;justify-self:auto;white-space:nowrap;padding:15px 19px}
+.site-header .header-actions>.header-login,.site-header .header-actions>.primary{grid-column:auto;justify-self:auto;display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;width:170px;min-height:48px;margin:0;padding:13px 16px;font-size:14px;border-radius:6px;white-space:nowrap}
+.site-header .header-actions>.header-login{background:#914dff;border:1px solid #b58aff;color:#fff;font-weight:750;transition:background .2s,transform .2s,box-shadow .2s}
+.site-header .header-actions>.header-login:hover{background:#a66dff;border-color:#cba8ff;transform:translateY(-2px);box-shadow:0 7px 18px #914dff44}
 .site-header .mobile-nav{display:none}
 .hero{align-items:center}
 .hero-copy{min-width:0}
@@ -40,8 +41,7 @@ footer .footer-faq{row-gap:14px}
   .site-header>.brand{font-size:23px}
   .site-header .desktop-nav{gap:13px}
   .site-header .desktop-nav a{font-size:12px}
-  .site-header .header-actions>.header-login{padding:11px 12px}
-  .site-header .header-actions>.primary{padding:13px 13px;font-size:12px}
+  .site-header .header-actions>.header-login,.site-header .header-actions>.primary{width:148px;min-height:46px;padding:12px;font-size:12px}
 }
 @media(max-width:900px){
   .hero{gap:30px}
@@ -95,3 +95,48 @@ footer .footer-faq{row-gap:14px}
   .hero-photo{min-height:390px}
 }
 @media(prefers-reduced-motion:reduce){.primary{transition:none}.primary:hover,.primary:active{transform:none}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+
+/* Unified footer navigation buttons — Electric Night */
+.footer-faq :is(.reviews-footer-link,.faq-launch,.gig-log-link){
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  box-sizing:border-box;
+  min-height:48px;
+  margin:0;
+  padding:15px 20px;
+  background:#202520;
+  color:#fff;
+  border:1px solid #914dff;
+  border-radius:6px;
+  font-size:17px;
+  font-weight:700;
+  line-height:1.35;
+  text-align:center;
+  text-decoration:none;
+  box-shadow:none;
+  text-shadow:none;
+  transition:background-color .2s,border-color .2s,color .2s;
+}
+.footer-faq :is(.reviews-footer-link,.faq-launch,.gig-log-link):hover{
+  background:#914dff;
+  border-color:#b58aff;
+  color:#fff;
+}
+.footer-faq :is(.reviews-footer-link,.faq-launch,.gig-log-link):focus-visible{
+  outline:3px solid #b6ff35;
+  outline-offset:4px;
+}
+@media(max-width:700px){
+  .footer-faq :is(.reviews-footer-link,.faq-launch,.gig-log-link){width:100%}
+}
+@media(prefers-reduced-motion:reduce){
+  .footer-faq :is(.reviews-footer-link,.faq-launch,.gig-log-link){transition:none}
+}
+
+.site-header [data-mix-listen][hidden]{display:none}
+@media (min-width:701px) and (max-width:950px){
+  header.site-header:has(.desktop-nav [data-mix-listen]:not([hidden])){grid-template-columns:1fr auto}
+  .site-header:has(.desktop-nav [data-mix-listen]:not([hidden])) .desktop-nav{grid-row:2;grid-column:1/-1}
+}

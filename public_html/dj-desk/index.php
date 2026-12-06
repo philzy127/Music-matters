@@ -47,7 +47,8 @@ if (!$isResetRequested && !empty($config['configured'])) {
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
     <title><?php echo htmlspecialchars($brandName); ?> · Live Event Desk</title>
-    <link rel="stylesheet" href="./style.css?v=200">
+    <link rel="stylesheet" href="./style.css?v=233">
+    <link rel="stylesheet" href="./music-performance.css?v=4">
     <script>
         window.djDeskConfig = {
             apiBase: '<?php echo addslashes($apiBase); ?>',
@@ -59,8 +60,8 @@ if (!$isResetRequested && !empty($config['configured'])) {
             tipLink: <?php echo json_encode($tipLink); ?>
         };
     </script>
-    <script type="module" src="./app.js?v=204"></script>
-</head>
+    <script type="module" src="./app.js?v=302"></script>
+<link rel="stylesheet" href="/back-to-top.css?v=2"></head>
 <body>
     <aside>
         <a class="brand" href="#dashboard"><?php echo htmlspecialchars(strtoupper($brandName)); ?><span>EVENT MANAGER</span></a>
@@ -73,7 +74,7 @@ if (!$isResetRequested && !empty($config['configured'])) {
             <a href="#events">▦ &nbsp; Events</a>
             <a href="#new">＋ &nbsp; New booking</a>
             <a href="#requests">◇ &nbsp; Date requests</a>
-            <a href="#music-admin">♫ &nbsp; Song requests</a>
+            <a href="#social-media">▤ &nbsp; Social Media</a>
         </nav>
         <div class="local">
             <i></i> DJ BOOTH &amp; CLIENT HUB
@@ -85,6 +86,7 @@ if (!$isResetRequested && !empty($config['configured'])) {
         <header>
             <span>BUSINESS COMMAND CENTER</span>
             <div style="display:flex;align-items:center;gap:12px;">
+                <a class="header-song-requests" hidden href="#music-admin">♫ Song Requests</a>
                 <span class="pill">Live Desk</span>
             </div>
         </header>
@@ -104,5 +106,5 @@ if (!$isResetRequested && !empty($config['configured'])) {
         </div>
         <div id="app"></div>
     </main>
-</body>
+<script src="/back-to-top.js?v=2" defer></script><script src="/mix-lounge-mini.js?v=4" defer></script></body>
 </html>

@@ -35,3 +35,9 @@
 #reviews .section-heading h2 { margin-bottom: 14px; }
 #reviews .section-heading > p { max-width: 580px; margin: 0 auto; }
 .gig-log-link{margin:0;background:linear-gradient(160deg,#a46aff,#7432ce);border-color:#b886ff;color:white;font-weight:700}.footer-faq{flex-wrap:wrap}
+
+/* Give the wedding feature links separate rows in the desktop grid. */
+@media (min-width: 901px) {
+  #wedding-inspiration > figure { grid-row: 1 / 4; }
+  #wedding-inspiration > .wedding-link:nth-of-type(2) { grid-row: 3; }
+}

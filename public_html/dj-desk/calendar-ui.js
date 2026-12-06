@@ -1,0 +1,39 @@
+export function mountCalendarSettings({api,esc,message}) {
+  const root=document.querySelector('#calendarIntegrationCenter');
+  if(!root)return;
+  const safe=esc||((value)=>String(value??''));
+  const state={status:null,calendars:[],loading:false};
+  const render=(notice='')=>{
+    const s=state.status||{};
+    const env=s.environment==='staging'?'Staging':s.environment==='production'?'Production':'Unavailable';
+    root.innerHTML=`<section class="card">
+      <div class="heading"><div><h2>Google Calendar · ${safe(env)}</h2><p>Sync confirmed bookings and keep this environment in its own calendar.</p></div><span class="badge ${s.connected?'':'purple'}">${s.connected?'Connected':'Not connected'}</span></div>
+      <p class="hint">${s.connected?`Google account: <strong>${safe(s.connectedEmail||'Connected')}</strong>`:'Connect your Google account after saving the OAuth credentials below.'} Staging and Production require separate dedicated calendars.</p>
+      <div class="grid">
+       <label class="wide">Google OAuth Client ID<input id="calendarClientId" type="text" autocomplete="off" value="" placeholder="${s.hasClientId?'Saved securely · leave blank to keep':'Paste the Client ID from Google Cloud'}"></label>
+       <label class="wide">Google OAuth Client Secret<input id="calendarClientSecret" type="password" autocomplete="new-password" value="" placeholder="${s.hasClientId?'Saved securely · leave blank to keep':'Paste the Client Secret from Google Cloud'}"></label>
+       <div class="wide hint">Authorized redirect URI: <code>${safe(s.callbackUrl||'')}</code></div>
+       <label>Dedicated calendar for ${safe(env)}<select id="calendarTarget" ${!s.connected?'disabled':''}><option value="">${s.connected?'Choose a calendar…':'Connect Google to choose a calendar'}</option>${state.calendars.filter(c=>!c.primary&&c.accessRole!=='reader').map(c=>`<option value="${safe(c.id)}" ${c.id===s.calendarId?'selected':''}>${safe(c.name)}${c.accessRole==='owner'?' · owner':''}</option>`).join('')}</select><small class="input-guidance">Create a Google Calendar named with “${safe(env)}” in Google Calendar first. Primary calendars are excluded to keep environments separate.</small></label>
+       <label>Setup buffer before event (minutes)<input id="calendarSetupBuffer" type="number" min="0" max="720" step="5" value="${safe(s.setupBuffer??60)}"></label>
+       <label>Breakdown buffer after event (minutes)<input id="calendarBreakdownBuffer" type="number" min="0" max="720" step="5" value="${safe(s.breakdownBuffer??30)}"></label>
+       <label>Event timezone<select id="calendarTimezone"><option value="America/New_York" ${(s.timezone||'America/New_York')==='America/New_York'?'selected':''}>Eastern Time · New York</option><option value="America/Chicago" ${s.timezone==='America/Chicago'?'selected':''}>Central Time</option><option value="America/Denver" ${s.timezone==='America/Denver'?'selected':''}>Mountain Time</option><option value="America/Los_Angeles" ${s.timezone==='America/Los_Angeles'?'selected':''}>Pacific Time</option}></select></label>
+       <label class="check-row" style="display:flex;align-items:center;gap:10px"><input id="calendarEnabled" type="checkbox" ${s.enabled?'checked':''} style="width:18px;height:18px;accent-color:var(--lime)"><span>Automatically sync confirmed bookings</span></label>
+      </div>
+      <div class="actions"><button type="button" id="calendarSave" class="button">Save Calendar Settings</button><button type="button" id="calendarConnect" class="button secondary" ${!s.hasClientId?'disabled':''}>${s.connected?'Reconnect Google':'Connect Google Calendar'}</button><button type="button" id="calendarSync" class="button secondary" ${!s.connected||!s.calendarId?'disabled':''}>Synchronize Existing Confirmed Bookings</button><button type="button" id="calendarDisconnect" class="button secondary" ${!s.connected?'disabled':''}>Disconnect</button></div>
+      <div class="test-result ${s.lastError?'error':'success'}" ${s.lastError?'':'hidden'}>${s.lastError?`Last sync error: ${safe(s.lastError)}`:''}</div>
+      <p class="hint">Last synchronization: ${safe(s.lastSyncedAt||'Not yet synchronized')}${notice?`<br><strong>${safe(notice)}</strong>`:''}</p>
+      <div id="calendarSyncReport" class="test-result" hidden></div>
+      <p class="hint">On first setup, create two separate calendars in Google Calendar (for example, <strong>DJ Desk - Staging</strong> and <strong>DJ Desk - Production</strong>). Each site only accepts a calendar whose name includes its environment. Google authorization is required once for each environment.</p>
+    </section>`;
+    bind();
+  };
+  const bind=()=>{
+    const button=(id,fn)=>{const el=root.querySelector('#'+id);if(el)el.onclick=fn;};
+    button('calendarSave',async()=>{const clientId=root.querySelector('#calendarClientId').value.trim(),clientSecret=root.querySelector('#calendarClientSecret').value.trim();const btn=root.querySelector('#calendarSave');btn.disabled=true;try{state.status=await api('admin/google-calendar/settings','POST',{clientId,clientSecret,calendarId:root.querySelector('#calendarTarget').value,setupBuffer:Number(root.querySelector('#calendarSetupBuffer').value),breakdownBuffer:Number(root.querySelector('#calendarBreakdownBuffer').value),timezone:root.querySelector('#calendarTimezone').value,enabled:root.querySelector('#calendarEnabled').checked});if(state.status.connected)state.calendars=await api('admin/google-calendar/calendars');render('Settings saved.');message('Google Calendar settings saved.');}catch(e){message(e.message,true);btn.disabled=false;}});
+    button('calendarConnect',()=>{if(!state.status?.hasClientId){message('Save your Google OAuth Client ID and Client Secret first.',true);return;}window.location.href=apiBaseUrl()+'admin/google-calendar/connect';});
+    button('calendarSync',async()=>{const btn=root.querySelector('#calendarSync'),report=root.querySelector('#calendarSyncReport');btn.disabled=true;report.hidden=false;report.className='test-result testing';report.textContent='Synchronizing confirmed bookings…';try{const result=await api('admin/google-calendar/sync','POST',{});report.className=result.errors?.length?'test-result error':'test-result success';const parts=[`${result.synced} confirmed booking(s) synchronized`,`${result.removed} canceled or unconfirmed entry(ies) removed`,`${result.conflicts.length} scheduling conflict(s) found`,`${result.errors.length} error(s)`];report.textContent=parts.join(' · ')+(result.conflicts.length?`\nConflicts: ${result.conflicts.map(c=>`${c.booking} overlaps ${c.event} (${c.source})`).join('; ')}`:'')+(result.errors.length?`\nErrors: ${result.errors.map(e=>`${e.booking}: ${e.message}`).join('; ')}`:'');state.status=await api('admin/google-calendar/status');render();root.querySelector('#calendarSyncReport').hidden=false;root.querySelector('#calendarSyncReport').className=report.className;root.querySelector('#calendarSyncReport').textContent=report.textContent;}catch(e){report.className='test-result error';report.textContent=e.message;}finally{const current=root.querySelector('#calendarSync');if(current)current.disabled=false;}});
+    button('calendarDisconnect',async()=>{if(!confirm('Disconnect Google Calendar? Existing entries will stay in your calendar.'))return;try{await api('admin/google-calendar/disconnect','POST',{});state.status=await api('admin/google-calendar/status');state.calendars=[];render('Disconnected. Existing calendar entries remain.');}catch(e){message(e.message,true);}});
+  };
+  const apiBaseUrl=()=>{const p=window.location.pathname;return p.substring(0,p.lastIndexOf('/')+1)+'api/';};
+  (async()=>{try{state.status=await api('admin/google-calendar/status');if(state.status.connected)state.calendars=await api('admin/google-calendar/calendars');render();}catch(e){root.innerHTML=`<section class="card"><h2>Google Calendar Integration</h2><p>${safe(e.message)}</p></section>`;}})();
+}

@@ -1,4 +1,4 @@
-import {outdoorCoverageNotice} from './school-packages.js?v=180';
+import {outdoorCoverageNotice} from './school-packages.js?v=221';
 import {schoolSections,legacySchoolFields,playlistDeadline} from './school-schema.js?v=180';
 import {timeField,bindTimeFields,formatTime} from './time-input.js?v=180';
 export function mountSchool({form,event,plan,esc,field,area,admin}){

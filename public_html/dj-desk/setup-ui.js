@@ -1,3 +1,5 @@
+import {mountCalendarSettings} from './calendar-ui.js?v=3';
+
 /**
  * DJ Live Request Desk & Event Manager
  * Setup Wizard & Admin Desk Settings UI
@@ -280,6 +282,7 @@ export function setupUI({ api, app, head, esc, message, onComplete }) {
         <button type="button" data-set-tab="database">Database</button>
         <button type="button" data-set-tab="stripe">Stripe Payments</button>
         <button type="button" data-set-tab="security">Anti-Spam & Security</button>
+        <button type="button" data-set-tab="calendar">Google Calendar</button>
         <button type="button" data-set-tab="demo">Sample Data</button>
       </div>
 
@@ -459,6 +462,17 @@ export function setupUI({ api, app, head, esc, message, onComplete }) {
             <div id="testResultSettings" class="test-result" hidden></div>
           </div>
         </fieldset>
+          <div style="margin-top: 28px; padding-top: 24px; border-top: 1px solid #48513f;">
+            <strong style="color:var(--lime); font-size: 13px; text-transform: uppercase; letter-spacing: 0.05em; display:block; margin-bottom: 8px;">Setup Reset & Data Wipe</strong>
+            <p style="font-size: 13px; color: #cbd5e1; line-height: 1.5; margin-bottom: 16px;">
+              Return DJ Desk to initial setup mode while keeping or erasing database records. Both options clear the database name, username, and password; saved brand, email, and Stripe settings remain.
+            </p>
+            <div style="display:flex; gap:12px; align-items:center; flex-wrap:wrap;">
+              <button type="button" id="btnResetDesk" class="button secondary" style="border-color:#ff7d8a; color:#ffb6bd;">Re-run Setup Wizard (Keep Data)</button>
+              <button type="button" id="btnResetDeskWipe" class="button secondary" style="border-color:#ff4d4d; background:rgba(255,77,77,0.1); color:#ff6b6b;">⚠️ Erase All Desk Data & Reset Setup</button>
+            </div>
+            <div id="resetDeskNotice" class="test-result" hidden style="margin-top: 14px;"></div>
+          </div>
       </section>
 
       <!-- Tab: Stripe -->
@@ -511,29 +525,27 @@ export function setupUI({ api, app, head, esc, message, onComplete }) {
         </fieldset>
       </section>
 
-      <!-- Tab: Demo Data -->
-      <section class="card" data-settings-panel="demo" hidden>
-        <fieldset>
-          <legend>Demo Data & Sample Events Management</legend>
-          <p>Easily restore sample bookings, song requests, and client accounts for evaluation, or wipe all sample data cleanly for production.</p>
-          <div class="demo-management">
-            <button type="button" id="btnRestoreDemo" class="button secondary">Restore Sample Events & Requests</button>
-            <button type="button" id="btnClearDemo" class="button secondary" style="border-color:#ff7d8a;color:#ffb6bd;">Clear All Sample Data</button>
-          </div>
-          <div id="demoNotice" class="test-result" hidden></div>
+      <!-- Tab: Google Calendar -->
+      <section class="card" data-settings-panel="calendar" hidden><div id="calendarIntegrationCenter"></div></section>
 
-          <div style="margin-top: 28px; padding-top: 24px; border-top: 1px solid #48513f;">
-            <strong style="color:var(--lime); font-size: 13px; text-transform: uppercase; letter-spacing: 0.05em; display:block; margin-bottom: 8px;">Production Reset & Rerun Setup Wizard</strong>
-            <p style="font-size: 13px; color: #cbd5e1; line-height: 1.5; margin-bottom: 16px;">
-              Ready to launch in production or re-configure credentials? You can reset DJ-Desk back to initial setup mode to enter fresh production database credentials, brand settings, and your primary administrator account.
-            </p>
-            <div style="display:flex; gap:12px; align-items:center; flex-wrap:wrap;">
-              <button type="button" id="btnResetDesk" class="button secondary" style="border-color:#ff7d8a; color:#ffb6bd;">Reset Configuration (Keep Tables)</button>
-              <button type="button" id="btnResetDeskWipe" class="button secondary" style="border-color:#ff4d4d; background:rgba(255,77,77,0.1); color:#ff6b6b;">⚠️ Factory Reset & Wipe Test Data</button>
-            </div>
-            <div id="resetDeskNotice" class="test-result" hidden style="margin-top: 14px;"></div>
+      <!-- Tab: Sample Data -->
+      <section class="card" data-settings-panel="demo" hidden>
+        ${location.hostname === 'staging.music-matters.me' ? `
+          <fieldset>
+            <legend>Staging Event Data</legend>
+            <p>Clear inquiries, bookings, client access, contracts, requests, and event payments while keeping your setup and admin sign-in. This includes data entered by hand. Standalone bookkeeping and records already sent to Google Calendar or Stripe stay in place.</p>
+            <button type="button" id="btnClearStagingEvents" class="button secondary" style="border-color:#ff7d8a;color:#ffb6bd;">Clear Staging Event Data</button>
+          </fieldset>
+        ` : ''}
+        <fieldset>
+          <legend>Sample Events</legend>
+          <p>Load the built-in examples or remove them and their activity. Sample events are tracked automatically.</p>
+          <div class="demo-management">
+            <button type="button" id="btnRestoreDemo" class="button secondary">Load Sample Events</button>
+            <button type="button" id="btnClearDemo" class="button secondary">Remove Sample Events</button>
           </div>
         </fieldset>
+        <div id="demoNotice" class="test-result" role="status" hidden></div>
       </section>
 
       <div class="actions">
@@ -543,6 +555,7 @@ export function setupUI({ api, app, head, esc, message, onComplete }) {
     </form>`;
 
     const form = document.querySelector('#settingsForm');
+    mountCalendarSettings({api,esc,message});
 
     // Tab switcher
     document.querySelectorAll('[data-set-tab]').forEach(btn => {
@@ -771,37 +784,36 @@ export function setupUI({ api, app, head, esc, message, onComplete }) {
       };
     }
 
-    // Demo data controls
     const demoNotice = document.querySelector('#demoNotice');
-    document.querySelector('#btnRestoreDemo').onclick = async () => {
-      if (!confirm('Restore sample events and song requests? Existing events will be preserved or refreshed.')) return;
-      demoNotice.hidden = false;
-      demoNotice.className = 'test-result testing';
-      demoNotice.textContent = 'Restoring demo data...';
-      try {
-        const res = await api('admin/seed-demo', 'POST');
-        demoNotice.className = 'test-result success';
-        demoNotice.textContent = '✓ ' + (res.message || 'Demo data restored successfully.');
-      } catch (err) {
-        demoNotice.className = 'test-result error';
-        demoNotice.textContent = '✕ ' + err.message;
-      }
-    };
-
-    document.querySelector('#btnClearDemo').onclick = async () => {
-      if (!confirm('Are you sure you want to clear all sample events and requests? This action cannot be undone.')) return;
-      demoNotice.hidden = false;
-      demoNotice.className = 'test-result testing';
-      demoNotice.textContent = 'Clearing sample data...';
-      try {
-        const res = await api('admin/clear-demo', 'POST');
-        demoNotice.className = 'test-result success';
-        demoNotice.textContent = '✓ ' + (res.message || 'Sample data cleared.');
-      } catch (err) {
-        demoNotice.className = 'test-result error';
-        demoNotice.textContent = '✕ ' + err.message;
-      }
-    };
+    const demoControls = [
+      ['#btnRestoreDemo', 'admin/seed-demo', 'Loading sample events…'],
+      ['#btnClearDemo', 'admin/clear-demo', 'Removing sample events…',
+        'Remove the built-in sample events, sample inquiries, and activity attached to sample events?'],
+      ['#btnClearStagingEvents', 'admin/clear-staging-event-data', 'Clearing Staging event data…',
+        'Permanently clear all Staging inquiries, bookings, clients and portal access, contracts, song requests, and event payment records? Your admin sign-in, settings, standalone bookkeeping, Stripe records, and Google Calendar entries will be kept.']
+    ];
+    const demoButtons = demoControls.map(([selector]) => form.querySelector(selector)).filter(Boolean);
+    for (const [selector, path, pending, warning] of demoControls) {
+      const button = form.querySelector(selector);
+      if (!button) continue;
+      button.onclick = async () => {
+        if (warning && !confirm(warning)) return;
+        demoButtons.forEach(item => { item.disabled = true; });
+        demoNotice.hidden = false;
+        demoNotice.className = 'test-result testing';
+        demoNotice.textContent = pending;
+        try {
+          const result = await api(path, 'POST', {confirm: true});
+          demoNotice.className = 'test-result success';
+          demoNotice.textContent = result.message;
+        } catch (error) {
+          demoNotice.className = 'test-result error';
+          demoNotice.textContent = error.message;
+        } finally {
+          demoButtons.forEach(item => { item.disabled = false; });
+        }
+      };
+    }
 
     // Desk Reset handlers
     const btnResetDesk = document.querySelector('#btnResetDesk');
@@ -810,8 +822,8 @@ export function setupUI({ api, app, head, esc, message, onComplete }) {
 
     const handleDeskReset = async (wipeData = false) => {
       const promptMsg = wipeData
-        ? 'Are you sure you want to FACTORY RESET DJ-Desk?\n\nThis will permanently delete all test events, bookings, song requests, and contracts, and reset configuration so you can run the Setup Wizard from scratch.'
-        : 'Are you sure you want to reset the configuration?\n\nThis will return the system to initial setup mode so you can re-enter database and admin credentials. Existing database tables will be preserved.';
+        ? 'Erase all DJ Desk data and reset setup?\n\nThis permanently deletes all bookings, inquiries, clients, song requests, contracts, payment and finance records, administrator accounts, and sessions. Database tables remain. The setup wizard will reopen. Your brand, email, and Stripe settings remain saved; the database name, username, and password are cleared.'
+        : 'Re-run the setup wizard?\n\nAll database records and tables will be preserved. DJ Desk will return to initial setup mode and clear the database name, username, and password so you can enter them again. Existing brand, email, Stripe, and administrator settings will remain saved.';
       if (!confirm(promptMsg)) return;
 
       if (resetDeskNotice) {
