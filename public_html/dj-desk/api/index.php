@@ -17,7 +17,8 @@ set_exception_handler(function (\Throwable $e) {
         http_response_code(500);
         header('Content-Type: application/json; charset=utf-8');
     }
-    echo json_encode(['error' => $e->getMessage()]);
+    error_log('DJ Desk unhandled exception: ' . $e->getMessage() . ' @ ' . $e->getFile() . ':' . $e->getLine());
+    echo json_encode(['error' => 'Something went wrong on the server. Please try again.']);
     exit;
 });
 
@@ -76,7 +77,7 @@ function save_config_file(array $cfg): array {
     $configFile = dirname(__DIR__) . '/config.php';
     $dir = dirname($configFile);
     if (file_exists($configFile) && !is_writable($configFile)) {
-        @chmod($configFile, 0666);
+        @chmod($configFile, 0640);
     }
     if (!is_writable($dir) && !is_writable($configFile)) {
         return ['ok' => false, 'error' => "Cannot write to config.php. Please check write permissions on folder: $dir"];
@@ -87,7 +88,7 @@ function save_config_file(array $cfg): array {
         $lastErr = error_get_last();
         return ['ok' => false, 'error' => "Failed to write config.php: " . ($lastErr['message'] ?? 'Permission denied')];
     }
-    @chmod($configFile, 0666);
+    @chmod($configFile, 0640);
     if (function_exists('opcache_invalidate')) {
         @opcache_invalidate($configFile, true);
     }
@@ -363,7 +364,19 @@ if ($path === 'setup/save' && $method === 'POST') {
             }
         }
         $isConfigured = !$isResetRequested && !empty($config['configured']) && $dbConnected && $hasAdminUser;
-        if ($isConfigured) {
+        // Installer lock: if the saved database already holds an admin account, never allow anonymous setup,
+        // even when config.php was edited back to "unconfigured".
+        $adminAlreadyExists = $hasAdminUser;
+        if (!$adminAlreadyExists && !empty($config['db']['name'])) {
+            try {
+                DJ_Database::init($config);
+                $users_table = DJ_Database::get_table_name('users');
+                $adminAlreadyExists = ((int)DJ_Database::get_var("SELECT COUNT(*) FROM $users_table WHERE role = 'admin'") > 0);
+            } catch (\Throwable $e) {
+                $adminAlreadyExists = false;
+            }
+        }
+        if ($isConfigured || $adminAlreadyExists) {
             require_admin();
         }
 
@@ -935,7 +948,12 @@ if ($path === 'auth/login' && $method === 'POST') {
         $res = DJ_Auth::login($email, $password);
         json_response($res);
     } catch (\Throwable $e) {
-        json_error($e->getMessage(), 401);
+        $code = (int)$e->getCode();
+        if ($code === 401 || $code === 429) {
+            json_error($e->getMessage(), $code);
+        }
+        error_log('DJ Desk login error: ' . $e->getMessage());
+        json_error('Unable to sign in right now. Please try again.', 500);
     }
 }
 
@@ -954,7 +972,12 @@ if ($path === 'auth/accept' && $method === 'POST') {
         $res = DJ_Auth::accept_invitation($token, $password, $name);
         json_response($res);
     } catch (\Throwable $e) {
-        json_error($e->getMessage(), 400);
+        $code = (int)$e->getCode();
+        if (in_array($code, [400, 401, 429], true)) {
+            json_error($e->getMessage(), $code);
+        }
+        error_log('DJ Desk invitation error: ' . $e->getMessage());
+        json_error('Unable to accept this invitation right now. Please try again.', 500);
     }
 }
 

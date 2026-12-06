@@ -1,0 +1,10 @@
+# Server-owned / secret files: never commit these (use config.sample.php as the template)
+public_html/dj-desk/config.php
+public_html/dj-desk/config-google-calendar.php
+public_html/dj-desk/data/*
+!public_html/dj-desk/data/.gitkeep
+public_html/dj-desk/api/php_errorlog
+php_errorlog
+*.sqlite*
+*.log
+.DS_Store

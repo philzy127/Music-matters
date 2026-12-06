@@ -59,6 +59,7 @@ jobs:
           php tests/staging-client-booking.php
           php tests/staging-retainer-checkout.php
           php tests/staging-kiosk-sign-in.php
+          php tests/auth-hardening.php
       - name: Check deployment configuration
         env:
           FTP_HOST: ${{ secrets.SITE_FTPS_HOST }}

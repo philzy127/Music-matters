@@ -98,7 +98,7 @@ if (!$isResetRequested && !empty($config['configured'])) {
                     <ol style="margin-left: 20px; margin-bottom: 8px; line-height: 1.6;">
                         <li>In your hosting control panel (cPanel, etc.), create a MySQL database and user.</li>
                         <li>Open <code>config.php</code> in this folder and update <code>name</code>, <code>user</code>, and <code>pass</code> under the <code>db</code> section.</li>
-                        <li>Refresh this page. All database tables and demo events will automatically initialize!</li>
+                        <li>Refresh this page. All database tables will automatically initialize!</li>
                     </ol>
                     <small style="color: #94a3b8;">Database status: <?php echo htmlspecialchars($dbMessage); ?></small>
                 </div>
