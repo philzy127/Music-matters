@@ -1567,10 +1567,13 @@ if ($method === 'GET' && preg_match('#^(admin|portal)/events/([a-f0-9-]+)/contra
     $snap = json_decode($c['snapshot'], true) ?: [];
 
     $brandName = $config['brand']['name'] ?? 'DJ Jesse B';
-    $html = "<!doctype html><html><head><meta charset='utf-8'><title>Contract v{$c['revision']}</title>"
+    $rev = (int)($c['revision'] ?? 1);
+    $statusSafe = htmlspecialchars((string)($c['status'] ?? ''), ENT_QUOTES, 'UTF-8');
+    $issuedSafe = htmlspecialchars((string)($c['created_at'] ?? ''), ENT_QUOTES, 'UTF-8');
+    $html = "<!doctype html><html><head><meta charset='utf-8'><title>Contract v{$rev}</title>"
           . "<style>body{font-family:sans-serif;max-width:800px;margin:40px auto;line-height:1.6;color:#1e293b;padding:0 20px;}h1,h2{color:#0f172a;}pre{background:#f1f5f9;padding:16px;border-radius:8px;white-space:pre-wrap;}</style></head><body>"
-          . "<h1>" . htmlspecialchars($snap['event']['name'] ?? ($brandName . ' Entertainment Agreement')) . "</h1>"
-          . "<p><b>Version {$c['revision']}</b> · Status: <b>{$c['status']}</b> · Issued: {$c['created_at']}</p>"
+          . "<h1>" . htmlspecialchars((string)($snap['event']['name'] ?? ($brandName . ' Entertainment Agreement')), ENT_QUOTES, 'UTF-8') . "</h1>"
+          . "<p><b>Version {$rev}</b> · Status: <b>{$statusSafe}</b> · Issued: {$issuedSafe}</p>"
           . "<hr>"
           . "<h3>Event Details</h3>"
           . "<p>Client: " . htmlspecialchars($snap['signerName'] ?? '') . " (" . htmlspecialchars($snap['signerEmail'] ?? '') . ")<br>"
@@ -1581,7 +1584,7 @@ if ($method === 'GET' && preg_match('#^(admin|portal)/events/([a-f0-9-]+)/contra
           . "</body></html>";
 
     header('Content-Type: text/html; charset=utf-8');
-    header('Content-Disposition: attachment; filename="contract-v' . $c['revision'] . '.html"');
+    header('Content-Disposition: attachment; filename="contract-v' . $rev . '.html"');
     echo $html;
     exit;
 }
@@ -2332,6 +2335,63 @@ if ($path === 'intake/requests' && $method === 'POST') {
     }
 
     unset($input['inquiryHistory'], $input['informationRequest'], $input['travelReview'], $input['holdUntil'], $input['declineResponse']);
+    // Client-supplied money fields are untrusted: require a sane, finite, non-negative amount before storing.
+    // (Admins still review and approve every request; this stops junk/overflow values reaching contracts and Stripe.)
+    foreach ([['quote', 'total'], ['amount', null]] as [$moneyKey, $moneySub]) {
+        $holder = $moneySub === null ? $input : ($input[$moneyKey] ?? null);
+        $raw = $moneySub === null ? ($input[$moneyKey] ?? null) : (is_array($holder) ? ($holder[$moneySub] ?? null) : null);
+        if ($raw === null) continue;
+        $clean = filter_var($raw, FILTER_VALIDATE_FLOAT);
+        if ($clean === false || !is_finite($clean) || $clean < 0 || $clean > 250000) {
+            json_error('Enter a valid quote amount.', 422, $moneyKey);
+        }
+        if ($moneySub === null) $input[$moneyKey] = round($clean, 2);
+        else $input[$moneyKey][$moneySub] = round($clean, 2);
+    }
+    if (is_array($input['quote'] ?? null)) {
+        if (isset($input['quote']['package']) && is_array($input['quote']['package']) && isset($input['quote']['package']['price'])) {
+            $pkgPrice = filter_var($input['quote']['package']['price'], FILTER_VALIDATE_FLOAT);
+            if ($pkgPrice === false || !is_finite($pkgPrice) || $pkgPrice < 0 || $pkgPrice > 250000) {
+                json_error('Enter a valid package price.', 422, 'quote');
+            }
+            $input['quote']['package']['price'] = round($pkgPrice, 2);
+        }
+        if (isset($input['quote']['items']) && is_array($input['quote']['items'])) {
+            foreach ($input['quote']['items'] as $idx => $item) {
+                if (!is_array($item)) continue;
+                foreach (['unitPrice', 'total'] as $mf) {
+                    if (!isset($item[$mf])) continue;
+                    $v = filter_var($item[$mf], FILTER_VALIDATE_FLOAT);
+                    if ($v === false || !is_finite($v) || $v < 0 || $v > 250000) {
+                        json_error('Enter a valid line item amount.', 422, 'quote');
+                    }
+                    $input['quote']['items'][$idx][$mf] = round($v, 2);
+                }
+                if (isset($item['quantity'])) {
+                    $q = filter_var($item['quantity'], FILTER_VALIDATE_FLOAT);
+                    if ($q === false || !is_finite($q) || $q < 0 || $q > 1000) {
+                        json_error('Enter a valid line item quantity.', 422, 'quote');
+                    }
+                    $input['quote']['items'][$idx]['quantity'] = $q;
+                }
+            }
+        }
+    }
+    foreach (['selection', 'quote'] as $selHost) {
+        if ($selHost === 'selection' && is_array($input['selection'] ?? null)) {
+            $selRef = &$input['selection'];
+        } elseif ($selHost === 'quote' && is_array($input['quote']['selection'] ?? null)) {
+            $selRef = &$input['quote']['selection'];
+        } else {
+            continue;
+        }
+        foreach (['hazeApproval', 'bubblesApproval'] as $apKey) {
+            if (isset($selRef[$apKey]) && !in_array($selRef[$apKey], ['Pending', 'Approved', 'Declined'], true)) {
+                $selRef[$apKey] = 'Pending';
+            }
+        }
+        unset($selRef);
+    }
     $input = array_replace($input, DJ_InquiryReview::details($input));
     $type = $input['type'] ?? 'Wedding';
     $sendReceipt = is_string($type) && isset(DJ_InquiryReceipt::EVENT_LABELS[$type]);

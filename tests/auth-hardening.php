@@ -4,7 +4,7 @@ declare(strict_types=1);
 $root = __DIR__ . '/../public_html/dj-desk';
 require $root . '/api/Auth.php';
 $dbfile = tempnam(sys_get_temp_dir(), 'djauth');
-DJ_Database::init(['configured' => true, 'db' => ['driver' => 'sqlite', 'name' => $dbfile, 'prefix' => 'dj_']]);
+DJ_Database::init(['configured' => true, 'db' => ['driver' => 'sqlite', 'path' => $dbfile, 'prefix' => 'dj_']]);
 DJ_Database::create_tables();
 $users = DJ_Database::get_table_name('users');
 DJ_Database::insert($users, ['id' => 'u1', 'email' => 'a@x.test', 'password' => 'salt:' . hash_pbkdf2('sha256', 'correct horse battery', 'salt', 10000, 64), 'role' => 'admin']);

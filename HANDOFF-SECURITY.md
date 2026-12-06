@@ -23,5 +23,12 @@ Read this before merging `Staging` into your fork or deploying.
 ## Not changed on purpose
 - `.github/workflows/deploy-website.yml` is unchanged except one added test line (`php tests/auth-hardening.php`).
 
+## Security hardening batch 2 (pricing validation & XSS pass)
+- **Inquiry pricing bounds (`api/index.php`):** client-supplied `amount`, `quote.total`, `quote.package.price`, and `quote.items` (`unitPrice`, `total`, `quantity`) are now validated server-side as finite, non-negative, bounded numbers before storing. `hazeApproval` and `bubblesApproval` are allowlisted to `Pending` / `Approved` / `Declined`. (Admins still review and approve every inquiry before a contract is created.)
+- **XSS hardening:**
+  - `dj-desk/index.php`: `window.djDeskConfig` is now emitted with `json_encode(..., JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT)` instead of `addslashes()`, preventing `</script>` injection.
+  - `dj-desk/api/index.php`: contract download HTML escapes `revision`, `status`, and `created_at` with `ENT_QUOTES`, and casts `revision` to `(int)` in the `Content-Disposition` filename.
+  - `package-ui.js`, `service-controls.js`, `guided-planner.js`: escaped stored quote/selection fields (`guestCount`, `quantity`, `hazeApproval`, `bubblesApproval`, section headings) and coerced numeric input attributes via `Number(...) || 0`.
+
 ## Still open from the audit
-Server-side pricing (client sends `quote.total`), review of every `innerHTML` use for XSS, schema/DDL consolidation, and duplicate asset cleanup.
+Schema/DDL consolidation, `faq-question.php` spam/rate-limit hardening, and duplicate asset cleanup.

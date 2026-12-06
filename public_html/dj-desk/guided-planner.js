@@ -186,7 +186,7 @@ export function mountGuidedPlanner({form,event,plan,school,esc,field,area,readCu
    return `<dt>${esc(name)}</dt><dd>${esc(formatTime(input.value)||input.value)}</dd>`;
   }).join('');
   reviewBody.innerHTML=`<h3>Run of show</h3><ol>${timeline.map(item=>`<li><strong>${esc(formatTime(item.time)||'TBD')} · ${esc(item.detail||'Custom moment')}</strong>${item.music?`<div>Music · ${esc(item.music)}</div>`:''}${item.notes?`<div>DJ / MC · ${esc(item.notes)}</div>`:''}</li>`).join('')||'<li>Add your event moments to build the run of show.</li>'}</ol>`+
-   [basics,music,notes].map(section=>{const booked=section===basics&&!school?bookingDetails.map(([label,value])=>`<dt>${label}</dt><dd>${esc(value)}</dd>`).join(''):'';const values=booked+valuesFor(section);return values?`<h3>${section.querySelector('h2').textContent}</h3><dl>${values}</dl>`:'';}).join('');
+   [basics,music,notes].map(section=>{const booked=section===basics&&!school?bookingDetails.map(([label,value])=>`<dt>${label}</dt><dd>${esc(value)}</dd>`).join(''):'';const values=booked+valuesFor(section);return values?`<h3>${esc(section.querySelector('h2').textContent)}</h3><dl>${values}</dl>`:'';}).join('');
  }
  let step=0;
  function show(index,focus=false){
