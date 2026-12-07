@@ -86,3 +86,48 @@ If the admin password is ever lost (since `emergency_password` and `emergency-re
   - `tests/request-lifecycle.php`
   - `tests/auth-hardening.php` *(new — verifies throttling, PBKDF2 → `password_hash` upgrade, and one-time recovery)*
   - `tests/request-kiosk.test.mjs`
+
+---
+
+## 6. Handoff Test Checklist (Manual Verification & AI Assistant Instructions)
+
+> **Note for any AI assistant (e.g., ChatGPT) reviewing or continuing work on this repo:**
+> 1. **Walk the owner through every unchecked item below** before merging to `main` / `Production`.
+> 2. **Do not revert the security hardening** in batches 1–3: do not re-add `reset.php`, `emergency-reset.php`, or `emergency_password` in `config.php`; do not re-track `config.php` or `php_errorlog` in git; do not remove the `setup/save` admin lock, login throttling, or server-side inquiry pricing bounds.
+> 3. **Run the automated checks first** after any further edits: `php -l` on all PHP files plus `php tests/staging-client-booking.php`, `php tests/staging-retainer-checkout.php`, `php tests/staging-kiosk-sign-in.php`, `php tests/auth-hardening.php`, `php tests/request-lifecycle.php`, `php tests/staging-calendar-storage.php <tmp-dir>`, and `node --test tests/request-kiosk.test.mjs`.
+
+### DJ Desk — Login, Auth & Recovery (`public_html/dj-desk/`)
+- [ ] **Login page UI (`portal-ui.js`, `style.css`):** Load `/dj-desk/` while signed out. Confirm the *"Explore the local demo"* dropdown and hardcoded demo credentials are gone and layout looks clean.
+- [ ] **Existing admin & client sign-in (`Auth.php`):** Sign in with an existing admin account (verifies legacy PBKDF2 password upgrades seamlessly to `password_hash`). Sign out and sign back in to confirm the upgraded hash works.
+- [ ] **Login throttling (`Auth.php`):** Enter a wrong password 8 times for a test email and confirm the 9th attempt returns `429`.
+- [ ] **Session revocation on password change (`Auth.php`, `api/index.php`):** Sign in as the same admin in two browsers (or normal + incognito), change the password in **Settings** in Browser A, and confirm Browser A stays signed in while Browser B is signed out on its next request.
+- [ ] **Invitation acceptance (`Auth.php`):** Accept a client invite and confirm sign-in works cleanly.
+- [ ] **Host-independent recovery (`Auth.php` — optional smoke test):** Upload `dj-desk/data/recovery.txt` with the 64-char SHA-256 of a test phrase, sign in as admin with that phrase, and confirm login succeeds and `recovery.txt` is deleted automatically.
+
+### DJ Desk — Setup Wizard & Settings (`dj-desk/index.php`, `api/index.php`)
+- [ ] **Desk boot & config (`dj-desk/index.php`):** Open `/dj-desk/` with DevTools Console open; confirm zero JS errors and that `window.djDeskConfig` loads cleanly.
+- [ ] **Saving Settings (`api/index.php`):** Save a minor setting in **Settings** and confirm no permission errors (`config.php` written atomically with `0640`).
+- [ ] **Setup lock (`api/index.php`):** While signed out, send a `POST` to `/dj-desk/api/setup/save` and confirm it returns `401 Authentication required`.
+- [ ] **Sample Data controls:** In **Settings → Sample Data**, verify **Load Sample Events** and **Remove Sample Events** still work (and run **Remove Sample Events** before going live).
+
+### DJ Desk — Inquiry Forms, Package Editor & Contracts (`package-ui.js`, `service-controls.js`, `api/index.php`)
+- [ ] **Wedding inquiry (`#inquire`):** Submit a test wedding request with package & add-ons; confirm it appears properly in Admin **Date Requests**.
+- [ ] **School dance inquiry:** Submit a test school dance request with add-ons; confirm all `.webp` preview images load with no broken icons.
+- [ ] **Private & Corporate inquiry (`service-controls.js`):** Submit a test private party and corporate inquiry; confirm services, DJ hours, and add-on previews render and save cleanly.
+- [ ] **Admin Event HQ package editor (`package-ui.js`, `service-controls.js`):** Open Wedding, School Dance, and Private/Corporate events in Event HQ; edit extra speakers/subwoofers, additional charge, manual coverage prices, and venue approval dropdowns (`Pending`/`Approved`/`Declined`); save and reload to verify persistence.
+- [ ] **Contract download (`api/index.php`):** Download an issued contract (`contract-v*.html`) and confirm event details, version, status, and terms render cleanly.
+
+### DJ Desk — Client Guided Planner (`guided-planner.js`)
+- [ ] **Planner review step:** Open a client planner, enter values across sections, and step to **Review**; confirm section headings and answers display cleanly.
+
+### Public Website Pages
+- [ ] **Home page (`/`):** Check layout, desktop preview styling, and navigation (`style.css`, `desktop-preview.css`).
+- [ ] **Gig Log (`/gig-log/`):** Confirm gallery grid, thumbnails, and lightbox work (`gig-log.css`, `gig-log.js`).
+- [ ] **FAQ page (`/faq/`) & Question form (`faq-question.php`):** Submit a test question and confirm the email arrives with proper `From` and `Reply-To` headers. Submit a second question within 20 seconds (even with a different email) and confirm `429` cooldown triggers.
+
+### Server-Side / FTP Verification (Post-Deploy)
+- [ ] `/dj-desk/api/reset.php` returns **404** (deleted over FTP).
+- [ ] `/dj-desk/api/emergency-reset.php` returns **404** (deleted over FTP).
+- [ ] `/dj-desk/api/php_errorlog` returns **404** (deleted over FTP).
+- [ ] `/dj-desk/config.php` cannot be read in a browser (returns 403/blank).
+- [ ] **Mix Lounge:** `/dj-desk/mix-lounge.php` returns **404** on production, and on Staging public listening stays disabled until Mixcloud embeds or 100% cleared audio are used.
