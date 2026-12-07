@@ -602,12 +602,12 @@ dialog .send-confirmation > input[type="checkbox"] {
 .addon-approval-card + .addon-approval-card { margin-top: 16px; }
 .grid > .addon-approval-card + .addon-approval-card { margin-top: 0; }
 
-:is(form, fieldset, section, .card, .service-panel, .package-options, details):not(.grid):not(.actions):not(.tabs):not(.toolbar):not(.timeline-row):not(.event):not(.manual-coverage)
-  > label + :is(label, .grid, section, fieldset, details, .addon-approval-card, button, .actions, .check-row) {
+:is(form, fieldset, section, .card, .service-panel, .package-options, details):not(.grid):not(.actions):not(.tabs):not(.toolbar):not(.timeline-row):not(.event):not(.manual-coverage):not(.time-selects):not(.foam-sticks-choice)
+  > :is(label, input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]), select, textarea) + :is(label, input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]), select, textarea, .grid, section, fieldset, details, .addon-approval-card, button, .actions, .check-row) {
   margin-top: 16px;
 }
 
-:is(form, fieldset, section, .card, .service-panel, .package-options, details):not(.grid):not(.actions):not(.tabs):not(.toolbar):not(.timeline-row):not(.event):not(.manual-coverage)
-  > :is(.grid, section, fieldset, details, .addon-approval-card) + :is(label, .grid, section, fieldset, details, .addon-approval-card, button, .actions) {
+:is(form, fieldset, section, .card, .service-panel, .package-options, details):not(.grid):not(.actions):not(.tabs):not(.toolbar):not(.timeline-row):not(.event):not(.manual-coverage):not(.time-selects):not(.foam-sticks-choice)
+  > :is(.grid, section, fieldset, details, .addon-approval-card) + :is(label, input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]), select, textarea, .grid, section, fieldset, details, .addon-approval-card, button, .actions) {
   margin-top: 18px;
 }
