@@ -611,3 +611,7 @@ dialog .send-confirmation > input[type="checkbox"] {
   > :is(.grid, section, fieldset, details, .addon-approval-card) + :is(label, input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]), select, textarea, .grid, section, fieldset, details, .addon-approval-card, button, .actions) {
   margin-top: 18px;
 }
+
+/* Consistent icon-column alignment in DJ Desk sidebar navigation */
+aside nav a { display: flex; align-items: center; gap: 10px; }
+aside nav a .nav-icon { width: 1.25em; flex: 0 0 1.25em; text-align: center; line-height: 1; }

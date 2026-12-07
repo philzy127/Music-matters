@@ -47,7 +47,7 @@ if (!$isResetRequested && !empty($config['configured'])) {
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
     <title><?php echo htmlspecialchars($brandName, ENT_QUOTES, 'UTF-8'); ?> · Live Event Desk</title>
-    <link rel="stylesheet" href="./style.css?v=235">
+    <link rel="stylesheet" href="./style.css?v=236">
     <link rel="stylesheet" href="./music-performance.css?v=4">
     <script>
         window.djDeskConfig = <?php echo json_encode([
@@ -60,7 +60,7 @@ if (!$isResetRequested && !empty($config['configured'])) {
             'tipLink' => $tipLink,
         ], JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>;
     </script>
-    <script type="module" src="./app.js?v=302"></script>
+    <script type="module" src="./app.js?v=303"></script>
 <link rel="stylesheet" href="/back-to-top.css?v=2"></head>
 <body>
     <aside>
