@@ -592,3 +592,22 @@ dialog .send-confirmation > input[type="checkbox"] {
  .private-music-run td,.private-music-run tbody th{border:0;padding:5px 0}
  .private-music-mobile-label{display:block;margin:0 0 5px;font-weight:650}
 }
+
+/* Systemic vertical rhythm for stacked cards, sections, and form controls outside .grid */
+.card + .card { margin-top: 20px; }
+.manual-coverage { margin: 22px 0; display: grid; gap: 16px; }
+.manual-coverage > h3, .manual-coverage > p { margin: 0; }
+.addon-approval-card > * + .check-row { margin-top: 18px; }
+.addon-approval-card > .check-row:last-child { margin-bottom: 0; }
+.addon-approval-card + .addon-approval-card { margin-top: 16px; }
+.grid > .addon-approval-card + .addon-approval-card { margin-top: 0; }
+
+:is(form, fieldset, section, .card, .service-panel, .package-options, details):not(.grid):not(.actions):not(.tabs):not(.toolbar):not(.timeline-row):not(.event):not(.manual-coverage)
+  > label + :is(label, .grid, section, fieldset, details, .addon-approval-card, button, .actions, .check-row) {
+  margin-top: 16px;
+}
+
+:is(form, fieldset, section, .card, .service-panel, .package-options, details):not(.grid):not(.actions):not(.tabs):not(.toolbar):not(.timeline-row):not(.event):not(.manual-coverage)
+  > :is(.grid, section, fieldset, details, .addon-approval-card) + :is(label, .grid, section, fieldset, details, .addon-approval-card, button, .actions) {
+  margin-top: 18px;
+}
