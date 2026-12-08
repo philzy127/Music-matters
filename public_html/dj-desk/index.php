@@ -60,7 +60,7 @@ if (!$isResetRequested && !empty($config['configured'])) {
             'tipLink' => $tipLink,
         ], JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>;
     </script>
-    <script type="module" src="./app.js?v=303"></script>
+    <script type="module" src="./app.js?v=304"></script>
 <link rel="stylesheet" href="/back-to-top.css?v=2"></head>
 <body>
     <aside>
@@ -106,5 +106,5 @@ if (!$isResetRequested && !empty($config['configured'])) {
         </div>
         <div id="app"></div>
     </main>
-<script src="/back-to-top.js?v=2" defer></script><script src="/mix-lounge-mini.js?v=4" defer></script></body>
+<script src="/back-to-top.js?v=2" defer></script></body>
 </html>

@@ -12,6 +12,7 @@ This report summarizes the security audit, code hardening, stability fixes, and 
    - `public_html/dj-desk/api/reset.php` *(critical: unauthenticated web page that can wipe all database tables and reset `config.php`)*
    - `public_html/dj-desk/api/emergency-reset.php`
    - `public_html/dj-desk/api/php_errorlog` *(contains server paths and database name)*
+   - Mix Lounge files (removed for copyright/licensing compliance): `public_html/dj-desk/mix-lounge.php`, `public_html/dj-desk/mix-lounge-data.php`, `public_html/dj-desk/mix-lounge.js`, `public_html/dj-desk/mix-lounge.css`, `public_html/mix-lounge-mini.js`, `public_html/mix-lounge-mini.css`, and any `staging-mix-lounge-private/` directory outside `public_html`.
 2. **Back up `config.php` before pulling/merging into a working copy:**
    - `public_html/dj-desk/config.php` was removed from git tracking and added to `.gitignore` (`config.sample.php` remains the template).
    - If you merge into a local working copy that holds real credentials, copy `config.php` aside first, merge, then copy it back.
@@ -51,13 +52,10 @@ This report summarizes the security audit, code hardening, stability fixes, and 
 
 ## 3. Content & Compliance Recommendations (Action Needed Before Production)
 
-### Mix Lounge (`public_html/dj-desk/mix-lounge.php` & `public_html/mix-lounge-mini.js`)
-- **Current behavior:** Right now Mix Lounge is gated to `HTTP_HOST === 'staging.music-matters.me'` (so it returns `404` on production). However, once an admin checks *"Enable public listening on Staging"*, the audio stream (`?action=audio`), player, cover, and tracklist are **publicly accessible without a login**, and `mix-lounge-mini.js` mounts a public player on the main site.
-- **Copyright / DMCA risk:** Self-hosting MP3 mixes containing commercial copyrighted songs on a business website is generally **not legal without direct master-recording and publishing licenses** — even if it is free, even if it is placed behind a private client login (prospective clients are still the public under US copyright law, and promotional demos for a paid DJ business are commercial use), and even with timecoded artist credits. Allowing listeners to jump to specific timecodes makes it an interactive/on-demand stream, which is excluded from statutory webcasting licenses. The most immediate operational risk is a **DMCA takedown notice causing the web host to suspend the entire site/account**.
-- **Recommended content change:**
-  1. **Best option:** Host mixes on **Mixcloud** (which holds DJ-mix licensing deals and handles royalty reporting from tracklists) and embed the Mixcloud player inside the Mix Lounge UI instead of self-hosting MP3s.
-  2. **Alternative:** Only upload 100% original productions or explicitly cleared/royalty-free audio to self-hosted Mix Lounge.
-  3. **Until decided:** Keep public listening disabled on Staging and do not remove the `staging.music-matters.me` host gate.
+### Mix Lounge — Removed
+- **Decision:** Removed completely from `staging-hardening` due to copyright/DMCA licensing risk of self-hosting commercial DJ mixes (and deleted all 6 Mix Lounge files, nav links, mini-player script tags, CSP entry, and CSS rules).
+- **Future option:** If demo mixes are desired later, host them on **Mixcloud** (which holds DJ-mix licensing deals) and embed the Mixcloud player instead of self-hosting MP3 files.
+- **Server cleanup:** Because FTPS deploys do not delete remote files, remove the old Mix Lounge files and any `staging-mix-lounge-private/` folder from the server over FTP (see Section 1).
 
 ### Intentionally Left Unchanged
 - **`.github/workflows/deploy-website.yml`:** Left intact for the upstream maintainer's FTPS deployment setup (only added `php tests/auth-hardening.php` to the Staging test step). Note that Staging FTPS currently sets `ssl:check-hostname false` for the provider's Staging certificate alias; production keeps full hostname verification on.
@@ -130,4 +128,4 @@ If the admin password is ever lost (since `emergency_password` and `emergency-re
 - [ ] `/dj-desk/api/emergency-reset.php` returns **404** (deleted over FTP).
 - [ ] `/dj-desk/api/php_errorlog` returns **404** (deleted over FTP).
 - [ ] `/dj-desk/config.php` cannot be read in a browser (returns 403/blank).
-- [ ] **Mix Lounge:** `/dj-desk/mix-lounge.php` returns **404** on production, and on Staging public listening stays disabled until Mixcloud embeds or 100% cleared audio are used.
+- [ ] **Mix Lounge removed:** `/dj-desk/mix-lounge.php` and `/mix-lounge-mini.js` return **404** on both Staging and Production, and no `Mix Lounge` link appears in the site header or DJ Desk sidebar.

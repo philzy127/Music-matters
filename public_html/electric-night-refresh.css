@@ -134,9 +134,3 @@ footer .footer-faq{row-gap:14px}
 @media(prefers-reduced-motion:reduce){
   .footer-faq :is(.reviews-footer-link,.faq-launch,.gig-log-link){transition:none}
 }
-
-.site-header [data-mix-listen][hidden]{display:none}
-@media (min-width:701px) and (max-width:950px){
-  header.site-header:has(.desktop-nav [data-mix-listen]:not([hidden])){grid-template-columns:1fr auto}
-  .site-header:has(.desktop-nav [data-mix-listen]:not([hidden])) .desktop-nav{grid-row:2;grid-column:1/-1}
-}
