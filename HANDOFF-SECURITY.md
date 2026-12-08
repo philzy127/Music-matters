@@ -1,6 +1,14 @@
 # Final Security & Hardening Handoff Report (`staging-hardening`)
 
-This report summarizes the security audit, code hardening, stability fixes, and pre-production recommendations completed on branch `staging-hardening` (branched from `Staging` at `c68f11d`). All features, user-facing workflows, seed data, and UI design were preserved.
+> ## 🚦 CURRENT STATUS: TESTING PHASE — DO NOT PULL OR MERGE YET
+>
+> - **The live Staging site already has all of these changes deployed for testing.**
+> - **Keep your `Staging` branch intact** until you have walked through the full test checklist below on the live Staging site.
+> - **If anything looks off or needs adjustment:** report it back so it can be fixed here first — do **not** pull or merge yet.
+> - **Once every item gets a thumbs-up:** *then* pull/sync your fork from this branch and follow Section 1 (server FTP cleanup + `config.php` backup) before publishing to Production.
+> - **Workflow going forward:** *You build features → I harden & polish → you test on Staging & publish. Wash, rinse, repeat.*
+
+This report summarizes the security audit, code hardening, stability fixes, UI spacing/alignment polish, and Mix Lounge removal completed on branch `staging-hardening` (branched from `Staging` at `c68f11d`). All core features, user-facing workflows, seed data, and visual intent were preserved.
 
 ---
 
@@ -47,6 +55,8 @@ This report summarizes the security audit, code hardening, stability fixes, and 
 | **World-writable non-atomic `config.php` writes** | Changed `chmod` from `0666` to `0640` and updated `save_config_file()` to write to a temp file and atomically `rename()`. | `dj-desk/api/index.php` |
 | **Unvalidated DB table prefix** | Added `/^[a-zA-Z0-9_]{0,32}$/` validation in `DJ_Database::init()`. | `dj-desk/api/Database.php` |
 | **~30 MB of unused duplicate assets** | Removed 16 unreferenced `.png` previews in `dj-desk/` (UI uses `.webp`) and 4 unreferenced hashed CSS/JS files. | `dj-desk/*.png`, 4 hashed CSS/JS files |
+| **Missing vertical spacing between stacked form fields/cards** | Added a systemic CSS vertical-rhythm layer in `style.css` (`?v=236`) for `.manual-coverage`, `.addon-approval-card`, stacked `.card`s, and standalone `label`/`input`/`select`/`textarea` elements outside `.grid`. | `dj-desk/style.css`, `dj-desk/index.php`, `dj-desk/index.html` |
+| **Jagged DJ Desk sidebar menu alignment** | Wrapped sidebar icons in fixed-width centered `<span class="nav-icon">` elements with flexbox alignment so all menu labels align on the exact same vertical edge. | `dj-desk/app.js`, `dj-desk/style.css`, `dj-desk/index.php`, `dj-desk/index.html` |
 
 ---
 
@@ -90,11 +100,14 @@ If the admin password is ever lost (since `emergency_password` and `emergency-re
 ## 6. Handoff Test Checklist (Manual Verification & AI Assistant Instructions)
 
 > **Note for any AI assistant (e.g., ChatGPT) reviewing or continuing work on this repo:**
-> 1. **Walk the owner through every unchecked item below** before merging to `main` / `Production`.
-> 2. **Do not revert the security hardening** in batches 1–3: do not re-add `reset.php`, `emergency-reset.php`, or `emergency_password` in `config.php`; do not re-track `config.php` or `php_errorlog` in git; do not remove the `setup/save` admin lock, login throttling, or server-side inquiry pricing bounds.
-> 3. **Run the automated checks first** after any further edits: `php -l` on all PHP files plus `php tests/staging-client-booking.php`, `php tests/staging-retainer-checkout.php`, `php tests/staging-kiosk-sign-in.php`, `php tests/auth-hardening.php`, `php tests/request-lifecycle.php`, `php tests/staging-calendar-storage.php <tmp-dir>`, and `node --test tests/request-kiosk.test.mjs`.
+> 1. **We are currently in the TESTING PHASE on the live Staging site.** Instruct the owner to **keep their `Staging` branch intact** until every item below is tested and approved on Staging. Only *after* full approval should they perform a fork pull/sync. If anything fails or needs changes, report it back for fixing first.
+> 2. **Walk the owner through every unchecked item below** before pulling the fork or merging to `main` / `Production`.
+> 3. **Do not revert the security hardening** in batches 1–3: do not re-add `reset.php`, `emergency-reset.php`, `emergency_password` in `config.php`, or Mix Lounge; do not re-track `config.php` or `php_errorlog` in git; do not remove the `setup/save` admin lock, login throttling, or server-side inquiry pricing bounds.
+> 4. **Run the automated checks first** after any further edits: `php -l` on all PHP files plus `php tests/staging-client-booking.php`, `php tests/staging-retainer-checkout.php`, `php tests/staging-kiosk-sign-in.php`, `php tests/auth-hardening.php`, `php tests/request-lifecycle.php`, `php tests/staging-calendar-storage.php <tmp-dir>`, and `node --test tests/request-kiosk.test.mjs`.
 
-### DJ Desk — Login, Auth & Recovery (`public_html/dj-desk/`)
+### DJ Desk — UI Layout, Login, Auth & Recovery (`public_html/dj-desk/`)
+- [ ] **Sidebar menu alignment (`app.js`, `style.css`):** Confirm all DJ Desk sidebar menu labels (`Dashboard`, `Events`, `New booking`, `Date requests`, `Song requests`, `Financial Center`, `Social Media`, `Insurance`, `Settings`) align flush on the exact same vertical line with centered icons.
+- [ ] **Vertical form spacing (`style.css`):** Confirm stacked fields, inputs, cards, and **Manual coverage — admin only** (`Custom wedding base price ($)` → `Add ceremony coverage` / cocktail coverage checkboxes) have clean breathing room with no touching borders.
 - [ ] **Login page UI (`portal-ui.js`, `style.css`):** Load `/dj-desk/` while signed out. Confirm the *"Explore the local demo"* dropdown and hardcoded demo credentials are gone and layout looks clean.
 - [ ] **Existing admin & client sign-in (`Auth.php`):** Sign in with an existing admin account (verifies legacy PBKDF2 password upgrades seamlessly to `password_hash`). Sign out and sign back in to confirm the upgraded hash works.
 - [ ] **Login throttling (`Auth.php`):** Enter a wrong password 8 times for a test email and confirm the 9th attempt returns `429`.
