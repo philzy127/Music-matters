@@ -117,13 +117,21 @@ final class DJ_InquiryReceipt {
         $welcome = 'Thank you for reaching out about your event! I’ve received your inquiry. Please give me up to 24 hours to review your request and get back to you personally.';
         $status = 'Your requested date is awaiting my review. Please keep your reference number handy.';
         $escape = static fn(string $value): string => htmlspecialchars($value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
-        $body = '<p>' . $escape($welcome) . '</p><h2>Your request at a glance</h2><ul>';
+        $body = '<p style="font-size:15px;line-height:1.6;color:#e2e8f0;margin:0 0 20px;">' . $escape($welcome) . '</p>'
+            . '<h2 style="margin:0 0 12px;color:#ffffff;font-size:18px;">Your request at a glance</h2>'
+            . '<div style="background:#121812;border:1px solid #33422f;border-radius:8px;padding:16px 20px;margin:0 0 22px;">'
+            . '<table style="width:100%;border-collapse:collapse;font-size:14px;color:#e2e8f0;">';
         $plain = $welcome . "\n\nYour request at a glance\n";
         foreach ($summary as $label => $value) {
-            $body .= '<li><strong>' . $escape($label) . ':</strong> ' . $escape($value) . '</li>';
+            $body .= '<tr>'
+                . '<td style="padding:6px 12px 6px 0;vertical-align:top;width:165px;"><strong style="color:#b6ff35;">' . $escape($label) . ':</strong></td>'
+                . '<td style="padding:6px 0;vertical-align:top;color:#ffffff;">' . $escape($value) . '</td>'
+                . '</tr>';
             $plain .= "$label: $value\n";
         }
-        $body .= '</ul><p>' . $escape($status) . '</p><p>Thanks,<br>DJ Jesse B</p>';
+        $body .= '</table></div>'
+            . '<p style="font-size:14px;line-height:1.6;color:#cbd5e1;margin:0 0 16px;">' . $escape($status) . '</p>'
+            . '<p style="font-size:14px;line-height:1.6;color:#e2e8f0;margin:0;">Thanks,<br><strong style="color:#ffffff;">DJ Jesse B</strong></p>';
         $plain .= "\n$status\n\nThanks,\nDJ Jesse B";
 
         $title = 'I received your ' . strtolower($event) . ' inquiry';

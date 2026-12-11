@@ -315,7 +315,7 @@ final class DJ_GoogleCalendar {
         require_db();$session=require_admin();self::assertEnvironment();self::schema();
         if($path==='admin/google-calendar/connect'&&$method==='GET')self::startOAuth($session);
         if($path==='admin/google-calendar/status'&&$method==='GET')json_response(self::settingsView());
-        if($path==='admin/google-calendar/calendars'&&$method==='GET')json_response(self::calendarList());
+        if($path==='admin/google-calendar/calendars'&&$method==='GET'){try{json_response(self::calendarList());}catch(Throwable $e){$msg=self::cleanError($e->getMessage());self::saveError($msg);json_error($msg,502);}}
         if($path==='admin/google-calendar/settings'&&$method==='POST'){
             self::configWrite($input);$calId=trim((string)($input['calendarId']??''));$name='';
             if($calId!==''){$calendars=self::calendarList();foreach($calendars as $calendar)if(hash_equals($calendar['id'],$calId)){$name=$calendar['name'];if($calendar['primary'])json_error('Select the dedicated calendar named for this DJ Desk environment, not your primary calendar.',422);break;}if($name==='')json_error('Select a calendar returned by Google for this account.',422);$expected=self::env();if(stripos($name,$expected)===false)json_error('Calendar name must include “'.ucfirst($expected).'” to keep Staging and Production separate.',422);}

@@ -1,4 +1,4 @@
-import {mountCalendarSettings} from './calendar-ui.js?v=3';
+import {mountCalendarSettings} from './calendar-ui.js?v=4';
 
 /**
  * DJ Live Request Desk & Event Manager

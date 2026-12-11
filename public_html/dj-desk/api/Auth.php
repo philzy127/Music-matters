@@ -9,18 +9,103 @@ require_once __DIR__ . '/Database.php';
 class DJ_Auth {
 
     public static function hash_password(string $password): string {
-        $salt = bin2hex(random_bytes(16));
-        $hash = hash_pbkdf2('sha256', $password, $salt, 10000, 64);
-        return $salt . ':' . $hash;
+        // Native bcrypt/argon (whatever PASSWORD_DEFAULT is on this PHP build); salted and tunable.
+        return password_hash($password, PASSWORD_DEFAULT);
     }
 
     public static function verify_password(string $password, string $stored): bool {
+        // Legacy format written by earlier builds: "salt:pbkdf2hash". Still verified, then upgraded on login.
         if (strpos($stored, ':') !== false) {
             list($salt, $hash) = explode(':', $stored, 2);
             $computed = hash_pbkdf2('sha256', $password, $salt, 10000, 64);
             return hash_equals($hash, $computed);
         }
         return password_verify($password, $stored);
+    }
+
+    private static function is_legacy_hash(string $stored): bool {
+        return strpos($stored, ':') !== false;
+    }
+
+    /**
+     * Failed-login throttle. Host independent (stored in the database, keyed by email and client IP).
+     */
+    private const LOGIN_WINDOW = 900;      // 15 minutes
+    private const LOGIN_MAX_EMAIL = 8;
+    private const LOGIN_MAX_IP = 30;
+
+    private static function throttle_keys(string $email): array {
+        $ip = (string)($_SERVER['REMOTE_ADDR'] ?? 'cli');
+        return [
+            [hash('sha256', 'email|' . $email), self::LOGIN_MAX_EMAIL],
+            [hash('sha256', 'ip|' . $ip), self::LOGIN_MAX_IP],
+        ];
+    }
+
+    private static function throttle_table(): string {
+        $table = DJ_Database::get_table_name('login_attempts');
+        DJ_Database::pdo()->exec("CREATE TABLE IF NOT EXISTS $table (
+            bucket_key VARCHAR(64) NOT NULL PRIMARY KEY,
+            window_start BIGINT NOT NULL,
+            attempts INT NOT NULL
+        )");
+        return $table;
+    }
+
+    private static function throttle_assert(string $email): void {
+        $table = self::throttle_table();
+        foreach (self::throttle_keys($email) as [$key, $max]) {
+            $row = DJ_Database::get_row("SELECT window_start, attempts FROM $table WHERE bucket_key = ?", [$key]);
+            if ($row && (time() - (int)$row['window_start']) < self::LOGIN_WINDOW && (int)$row['attempts'] >= $max) {
+                throw new Exception('Too many sign-in attempts. Please wait 15 minutes and try again.', 429);
+            }
+        }
+    }
+
+    private static function throttle_fail(string $email): void {
+        $table = self::throttle_table();
+        foreach (self::throttle_keys($email) as [$key]) {
+            $row = DJ_Database::get_row("SELECT window_start, attempts FROM $table WHERE bucket_key = ?", [$key]);
+            if (!$row) {
+                DJ_Database::insert($table, ['bucket_key' => $key, 'window_start' => time(), 'attempts' => 1]);
+            } elseif ((time() - (int)$row['window_start']) >= self::LOGIN_WINDOW) {
+                DJ_Database::update($table, ['window_start' => time(), 'attempts' => 1], ['bucket_key' => $key]);
+            } else {
+                DJ_Database::update($table, ['attempts' => (int)$row['attempts'] + 1], ['bucket_key' => $key]);
+            }
+        }
+    }
+
+    private static function throttle_clear(string $email): void {
+        $table = self::throttle_table();
+        // Only the per-email bucket is cleared; the per-IP bucket keeps limiting guessing across many emails.
+        DJ_Database::delete($table, ['bucket_key' => self::throttle_keys($email)[0][0]]);
+    }
+
+    /**
+     * Owner recovery without terminal or host-specific tools: upload data/recovery.txt over FTP/SFTP/file manager
+     * containing ONLY the SHA-256 hex digest of a passphrase you choose. Signing in as the admin email with that
+     * passphrase works once, within 15 minutes; the file is then deleted (and refused if it cannot be deleted).
+     * The file holds a hash, never a password, so it is harmless even if a host serves it over the web.
+     */
+    private static function consume_recovery(string $password): bool {
+        $file = dirname(__DIR__) . '/data/recovery.txt';
+        if ($password === '' || !is_file($file)) {
+            return false;
+        }
+        if (time() - (int)@filemtime($file) > 900) {
+            @unlink($file);
+            return false;
+        }
+        $stored = strtolower(trim((string)@file_get_contents($file)));
+        if (!preg_match('/^[a-f0-9]{64}$/', $stored) || !hash_equals($stored, hash('sha256', $password))) {
+            return false;
+        }
+        if (!@unlink($file)) {
+            return false;
+        }
+        error_log('DJ Desk: admin recovery file used for sign-in.');
+        return true;
     }
 
     public static function get_current_session(): ?array {
@@ -63,31 +148,17 @@ class DJ_Auth {
         $sessions_table = DJ_Database::get_table_name('sessions');
 
         $email = strtolower(trim($email));
+        self::throttle_assert($email);
         $user = DJ_Database::get_row("SELECT * FROM $users_table WHERE email = ?", [$email]);
 
-        // Emergency Single-Admin Reset: Check config.php for emergency override credentials
-        $configFile = dirname(__DIR__) . '/config.php';
-        clearstatcache(true, $configFile);
-        $config = file_exists($configFile) ? require $configFile : [];
-        $adminEmail = strtolower(trim($config['admin']['email'] ?? 'admin@example.com'));
-        $emergencyPass = $config['admin']['emergency_password'] ?? ($config['admin']['password'] ?? null);
-
-        if (!empty($emergencyPass) && $email === $adminEmail && $password === $emergencyPass) {
-            $hashed = self::hash_password($emergencyPass);
-            if ($user) {
-                DJ_Database::update($users_table, ['password' => $hashed], ['id' => $user['id']]);
-                $user['password'] = $hashed;
-            } else {
-                $user = [
-                    'id'       => DJ_Database::uuid(),
-                    'email'    => $adminEmail,
-                    'password' => $hashed,
-                    'role'     => 'admin'
-                ];
-                DJ_Database::insert($users_table, $user);
-            }
-        } elseif (!$user || !self::verify_password($password, $user['password'])) {
+        $recovered = $user && ($user['role'] ?? '') === 'admin' && self::consume_recovery($password);
+        if (!$recovered && (!$user || !self::verify_password($password, (string)$user['password']))) {
+            self::throttle_fail($email);
             throw new Exception('Invalid email or password', 401);
+        }
+        self::throttle_clear($email);
+        if (!$recovered && self::is_legacy_hash((string)$user['password'])) {
+            DJ_Database::update($users_table, ['password' => self::hash_password($password)], ['id' => $user['id']]);
         }
 
         $rawToken = bin2hex(random_bytes(32));
@@ -139,6 +210,21 @@ class DJ_Auth {
         unset($_COOKIE['dj_desk_session']);
     }
 
+    public static function revoke_user_sessions(string $userId, bool $keepCurrent = false): void {
+        $sessions_table = DJ_Database::get_table_name('sessions');
+        if ($keepCurrent) {
+            $cookieToken = $_COOKIE['dj_desk_session'] ?? ($_SERVER['HTTP_X_DJ_SESSION'] ?? '');
+            if ($cookieToken !== '') {
+                DJ_Database::query(
+                    "DELETE FROM $sessions_table WHERE user_id = ? AND token <> ?",
+                    [$userId, hash('sha256', $cookieToken)]
+                );
+                return;
+            }
+        }
+        DJ_Database::delete($sessions_table, ['user_id' => $userId]);
+    }
+
     public static function create_invitation(string $eventId, string $email, string $scope = 'planner', string $name = ''): string {
         $inv_table = DJ_Database::get_table_name('invitations');
         $token = bin2hex(random_bytes(32));
@@ -186,6 +272,7 @@ class DJ_Auth {
         } else {
             $userId = $user['id'];
             DJ_Database::update($users_table, ['password' => $hashed], ['id' => $userId]);
+            self::revoke_user_sessions($userId, false);
         }
 
         if ($inv['access_scope'] === 'contract') {

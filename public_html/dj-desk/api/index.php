@@ -17,7 +17,8 @@ set_exception_handler(function (\Throwable $e) {
         http_response_code(500);
         header('Content-Type: application/json; charset=utf-8');
     }
-    echo json_encode(['error' => $e->getMessage()]);
+    error_log('DJ Desk unhandled exception: ' . $e->getMessage() . ' @ ' . $e->getFile() . ':' . $e->getLine());
+    echo json_encode(['error' => 'Something went wrong on the server. Please try again.']);
     exit;
 });
 
@@ -76,18 +77,33 @@ function save_config_file(array $cfg): array {
     $configFile = dirname(__DIR__) . '/config.php';
     $dir = dirname($configFile);
     if (file_exists($configFile) && !is_writable($configFile)) {
-        @chmod($configFile, 0666);
+        @chmod($configFile, 0640);
     }
     if (!is_writable($dir) && !is_writable($configFile)) {
         return ['ok' => false, 'error' => "Cannot write to config.php. Please check write permissions on folder: $dir"];
     }
     $export = "<?php\n/**\n * DJ Live Request Desk & Event Manager - Active Configuration\n */\n\nreturn " . var_export($cfg, true) . ";\n";
-    $bytes = @file_put_contents($configFile, $export, LOCK_EX);
-    if ($bytes === false) {
-        $lastErr = error_get_last();
-        return ['ok' => false, 'error' => "Failed to write config.php: " . ($lastErr['message'] ?? 'Permission denied')];
+    $tmpFile = is_writable($dir) ? @tempnam($dir, '.config-') : false;
+    if ($tmpFile !== false && @file_put_contents($tmpFile, $export, LOCK_EX) !== false) {
+        @chmod($tmpFile, 0640);
+        if (!@rename($tmpFile, $configFile)) {
+            @unlink($tmpFile);
+            $bytes = @file_put_contents($configFile, $export, LOCK_EX);
+            if ($bytes === false) {
+                $lastErr = error_get_last();
+                return ['ok' => false, 'error' => "Failed to write config.php: " . ($lastErr['message'] ?? 'Permission denied')];
+            }
+            @chmod($configFile, 0640);
+        }
+    } else {
+        if ($tmpFile !== false) @unlink($tmpFile);
+        $bytes = @file_put_contents($configFile, $export, LOCK_EX);
+        if ($bytes === false) {
+            $lastErr = error_get_last();
+            return ['ok' => false, 'error' => "Failed to write config.php: " . ($lastErr['message'] ?? 'Permission denied')];
+        }
+        @chmod($configFile, 0640);
     }
-    @chmod($configFile, 0666);
     if (function_exists('opcache_invalidate')) {
         @opcache_invalidate($configFile, true);
     }
@@ -363,7 +379,19 @@ if ($path === 'setup/save' && $method === 'POST') {
             }
         }
         $isConfigured = !$isResetRequested && !empty($config['configured']) && $dbConnected && $hasAdminUser;
-        if ($isConfigured) {
+        // Installer lock: if the saved database already holds an admin account, never allow anonymous setup,
+        // even when config.php was edited back to "unconfigured".
+        $adminAlreadyExists = $hasAdminUser;
+        if (!$adminAlreadyExists && !empty($config['db']['name'])) {
+            try {
+                DJ_Database::init($config);
+                $users_table = DJ_Database::get_table_name('users');
+                $adminAlreadyExists = ((int)DJ_Database::get_var("SELECT COUNT(*) FROM $users_table WHERE role = 'admin'") > 0);
+            } catch (\Throwable $e) {
+                $adminAlreadyExists = false;
+            }
+        }
+        if ($isConfigured || $adminAlreadyExists) {
             require_admin();
         }
 
@@ -600,6 +628,7 @@ if ($path === 'admin/settings' && $method === 'PUT') {
         $adminId = $session['user']['id'];
         $hashed = DJ_Auth::hash_password($input['admin']['password']);
         DJ_Database::update($users_table, ['password' => $hashed], ['id' => $adminId]);
+        DJ_Auth::revoke_user_sessions($adminId, true);
     }
 
     $saveRes = save_config_file($newConfig);
@@ -832,6 +861,9 @@ if (preg_match('#^admin/users/([a-f0-9-]+)$#', $path, $m)) {
 
         if (!empty($updates)) {
             DJ_Database::update($users_table, $updates, ['id' => $targetId]);
+            if (isset($updates['password'])) {
+                DJ_Auth::revoke_user_sessions($targetId, $targetId === ($session['user']['id'] ?? ''));
+            }
             if (isset($updates['email']) && ($config['admin']['email'] ?? '') === $target['email']) {
                 $config['admin']['email'] = $updates['email'];
                 save_config_file($config);
@@ -935,7 +967,12 @@ if ($path === 'auth/login' && $method === 'POST') {
         $res = DJ_Auth::login($email, $password);
         json_response($res);
     } catch (\Throwable $e) {
-        json_error($e->getMessage(), 401);
+        $code = (int)$e->getCode();
+        if ($code === 401 || $code === 429) {
+            json_error($e->getMessage(), $code);
+        }
+        error_log('DJ Desk login error: ' . $e->getMessage());
+        json_error('Unable to sign in right now. Please try again.', 500);
     }
 }
 
@@ -954,7 +991,12 @@ if ($path === 'auth/accept' && $method === 'POST') {
         $res = DJ_Auth::accept_invitation($token, $password, $name);
         json_response($res);
     } catch (\Throwable $e) {
-        json_error($e->getMessage(), 400);
+        $code = (int)$e->getCode();
+        if (in_array($code, [400, 401, 429], true)) {
+            json_error($e->getMessage(), $code);
+        }
+        error_log('DJ Desk invitation error: ' . $e->getMessage());
+        json_error('Unable to accept this invitation right now. Please try again.', 500);
     }
 }
 
@@ -1386,7 +1428,7 @@ if (preg_match('#^(admin|portal)/events/([a-f0-9-]+)/contracts$#', $path, $m)) {
         $schoolSigner = $school && $deliveryMethod === 'electronic'
             ? DJ_Database::get_row("SELECT id,role FROM $users WHERE email = ?", [$signerEmail])
             : null;
-        if ($schoolSigner && $schoolSigner['role'] !== 'client') json_error('Choose a client account as the school signer.', 422);
+        if ($schoolSigner && $schoolSigner['role'] !== 'client') json_error('That email belongs to an administrator account and cannot be used as a client signer. Use "Add another signer" below with a non-admin email address.', 422);
 
         $content = json_encode($snapshot);
         $contractId = DJ_Database::uuid();
@@ -1544,10 +1586,13 @@ if ($method === 'GET' && preg_match('#^(admin|portal)/events/([a-f0-9-]+)/contra
     $snap = json_decode($c['snapshot'], true) ?: [];
 
     $brandName = $config['brand']['name'] ?? 'DJ Jesse B';
-    $html = "<!doctype html><html><head><meta charset='utf-8'><title>Contract v{$c['revision']}</title>"
+    $rev = (int)($c['revision'] ?? 1);
+    $statusSafe = htmlspecialchars((string)($c['status'] ?? ''), ENT_QUOTES, 'UTF-8');
+    $issuedSafe = htmlspecialchars((string)($c['created_at'] ?? ''), ENT_QUOTES, 'UTF-8');
+    $html = "<!doctype html><html><head><meta charset='utf-8'><title>Contract v{$rev}</title>"
           . "<style>body{font-family:sans-serif;max-width:800px;margin:40px auto;line-height:1.6;color:#1e293b;padding:0 20px;}h1,h2{color:#0f172a;}pre{background:#f1f5f9;padding:16px;border-radius:8px;white-space:pre-wrap;}</style></head><body>"
-          . "<h1>" . htmlspecialchars($snap['event']['name'] ?? ($brandName . ' Entertainment Agreement')) . "</h1>"
-          . "<p><b>Version {$c['revision']}</b> · Status: <b>{$c['status']}</b> · Issued: {$c['created_at']}</p>"
+          . "<h1>" . htmlspecialchars((string)($snap['event']['name'] ?? ($brandName . ' Entertainment Agreement')), ENT_QUOTES, 'UTF-8') . "</h1>"
+          . "<p><b>Version {$rev}</b> · Status: <b>{$statusSafe}</b> · Issued: {$issuedSafe}</p>"
           . "<hr>"
           . "<h3>Event Details</h3>"
           . "<p>Client: " . htmlspecialchars($snap['signerName'] ?? '') . " (" . htmlspecialchars($snap['signerEmail'] ?? '') . ")<br>"
@@ -1558,7 +1603,7 @@ if ($method === 'GET' && preg_match('#^(admin|portal)/events/([a-f0-9-]+)/contra
           . "</body></html>";
 
     header('Content-Type: text/html; charset=utf-8');
-    header('Content-Disposition: attachment; filename="contract-v' . $c['revision'] . '.html"');
+    header('Content-Disposition: attachment; filename="contract-v' . $rev . '.html"');
     echo $html;
     exit;
 }
@@ -2309,6 +2354,63 @@ if ($path === 'intake/requests' && $method === 'POST') {
     }
 
     unset($input['inquiryHistory'], $input['informationRequest'], $input['travelReview'], $input['holdUntil'], $input['declineResponse']);
+    // Client-supplied money fields are untrusted: require a sane, finite, non-negative amount before storing.
+    // (Admins still review and approve every request; this stops junk/overflow values reaching contracts and Stripe.)
+    foreach ([['quote', 'total'], ['amount', null]] as [$moneyKey, $moneySub]) {
+        $holder = $moneySub === null ? $input : ($input[$moneyKey] ?? null);
+        $raw = $moneySub === null ? ($input[$moneyKey] ?? null) : (is_array($holder) ? ($holder[$moneySub] ?? null) : null);
+        if ($raw === null) continue;
+        $clean = filter_var($raw, FILTER_VALIDATE_FLOAT);
+        if ($clean === false || !is_finite($clean) || $clean < 0 || $clean > 250000) {
+            json_error('Enter a valid quote amount.', 422, $moneyKey);
+        }
+        if ($moneySub === null) $input[$moneyKey] = round($clean, 2);
+        else $input[$moneyKey][$moneySub] = round($clean, 2);
+    }
+    if (is_array($input['quote'] ?? null)) {
+        if (isset($input['quote']['package']) && is_array($input['quote']['package']) && isset($input['quote']['package']['price'])) {
+            $pkgPrice = filter_var($input['quote']['package']['price'], FILTER_VALIDATE_FLOAT);
+            if ($pkgPrice === false || !is_finite($pkgPrice) || $pkgPrice < 0 || $pkgPrice > 250000) {
+                json_error('Enter a valid package price.', 422, 'quote');
+            }
+            $input['quote']['package']['price'] = round($pkgPrice, 2);
+        }
+        if (isset($input['quote']['items']) && is_array($input['quote']['items'])) {
+            foreach ($input['quote']['items'] as $idx => $item) {
+                if (!is_array($item)) continue;
+                foreach (['unitPrice', 'total'] as $mf) {
+                    if (!isset($item[$mf])) continue;
+                    $v = filter_var($item[$mf], FILTER_VALIDATE_FLOAT);
+                    if ($v === false || !is_finite($v) || $v < 0 || $v > 250000) {
+                        json_error('Enter a valid line item amount.', 422, 'quote');
+                    }
+                    $input['quote']['items'][$idx][$mf] = round($v, 2);
+                }
+                if (isset($item['quantity'])) {
+                    $q = filter_var($item['quantity'], FILTER_VALIDATE_FLOAT);
+                    if ($q === false || !is_finite($q) || $q < 0 || $q > 1000) {
+                        json_error('Enter a valid line item quantity.', 422, 'quote');
+                    }
+                    $input['quote']['items'][$idx]['quantity'] = $q;
+                }
+            }
+        }
+    }
+    foreach (['selection', 'quote'] as $selHost) {
+        if ($selHost === 'selection' && is_array($input['selection'] ?? null)) {
+            $selRef = &$input['selection'];
+        } elseif ($selHost === 'quote' && is_array($input['quote']['selection'] ?? null)) {
+            $selRef = &$input['quote']['selection'];
+        } else {
+            continue;
+        }
+        foreach (['hazeApproval', 'bubblesApproval'] as $apKey) {
+            if (isset($selRef[$apKey]) && !in_array($selRef[$apKey], ['Pending', 'Approved', 'Declined'], true)) {
+                $selRef[$apKey] = 'Pending';
+            }
+        }
+        unset($selRef);
+    }
     $input = array_replace($input, DJ_InquiryReview::details($input));
     $type = $input['type'] ?? 'Wedding';
     $sendReceipt = is_string($type) && isset(DJ_InquiryReceipt::EVENT_LABELS[$type]);
@@ -2486,7 +2588,7 @@ if ($path === 'admin/requests' && $method === 'GET') {
     json_response($results);
 }
 
-if ($method === 'POST' && preg_match('#^admin/requests/([a-f0-9-]+)/(approve|prepare-contract|reopen|withdraw|revise-quote|decline|response|request-information|details|travel-preview)$#', $path, $m)) {
+if ($method === 'POST' && preg_match('#^admin/requests/([a-f0-9-]+)/(approve|prepare-contract|reopen|withdraw|close|revise-quote|decline|response|request-information|details|travel-preview)$#', $path, $m)) {
     require_db();
     $admin = require_admin();
     if (!hash_equals((string)$admin['csrf'], (string)($_SERVER['HTTP_X_CSRF_TOKEN'] ?? ''))) json_error('Refresh and try again.', 403);
@@ -2516,12 +2618,16 @@ if ($method === 'POST' && preg_match('#^admin/requests/([a-f0-9-]+)/(approve|pre
         json_response(DJ_InquiryReview::travel($b, $input, DJ_InquiryReview::settings($config)));
     }
 
-    if (in_array($action, ['reopen', 'withdraw', 'revise-quote'], true)) {
-        if (!$approvedForContract && !($action === 'revise-quote' && $active) &&
-            !($action === 'reopen' && in_array($row['state'], ['Declined', 'Withdrawn'], true) && empty($row['event_id']))) {
+    if (in_array($action, ['reopen', 'withdraw', 'close', 'revise-quote'], true)) {
+        if (!$approvedForContract && !in_array($action, ['revise-quote', 'close'], true) &&
+            !($action === 'reopen' && in_array($row['state'], ['Declined', 'Withdrawn', 'Closed'], true) && empty($row['event_id']))) {
             json_error('This action requires an inquiry without a booking or contract.', 409);
         }
+        if ($action === 'close' && !$active && !$approvedForContract) {
+            json_error('Only an open or unbooked inquiry can be closed.', 409);
+        }
         $reason = is_string($input['reason'] ?? null) ? trim($input['reason']) : '';
+        if ($action === 'close' && $reason === '') $reason = 'Closed before booking';
         if ($reason === '' || strlen($reason) > 1000) json_error('Enter a reason of up to 1,000 characters.', 422);
         if ($action === 'revise-quote') {
             $amount = filter_var($input['amount'] ?? null, FILTER_VALIDATE_FLOAT);
@@ -2537,9 +2643,9 @@ if ($method === 'POST' && preg_match('#^admin/requests/([a-f0-9-]+)/(approve|pre
             $reason = number_format($previous, 2) . ' → ' . number_format($amount, 2) . '. ' . $reason;
         }
         unset($b['informationRequest'], $b['travelReview'], $b['holdUntil']);
-        $labels = ['reopen' => 'Reopened', 'withdraw' => 'Approval withdrawn', 'revise-quote' => 'Quote revised'];
-        $saveInquiry(DJ_InquiryReview::audit($b, $labels[$action], $actor, $reason),
-            $action === 'withdraw' ? 'Withdrawn' : (DJ_InquiryReview::missing($b) ? 'Pending' : 'Ready for review'));
+        $labels = ['reopen' => 'Reopened', 'withdraw' => 'Approval withdrawn', 'close' => 'Inquiry closed', 'revise-quote' => 'Quote revised'];
+        $nextState = $action === 'close' ? 'Closed' : ($action === 'withdraw' ? 'Withdrawn' : (DJ_InquiryReview::missing($b) ? 'Pending' : 'Ready for review'));
+        $saveInquiry(DJ_InquiryReview::audit($b, $labels[$action], $actor, $reason), $nextState);
         json_response(['message' => $labels[$action] . '.']);
     }
 

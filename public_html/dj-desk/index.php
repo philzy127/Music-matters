@@ -46,21 +46,21 @@ if (!$isResetRequested && !empty($config['configured'])) {
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-    <title><?php echo htmlspecialchars($brandName); ?> · Live Event Desk</title>
-    <link rel="stylesheet" href="./style.css?v=233">
+    <title><?php echo htmlspecialchars($brandName, ENT_QUOTES, 'UTF-8'); ?> · Live Event Desk</title>
+    <link rel="stylesheet" href="./style.css?v=236">
     <link rel="stylesheet" href="./music-performance.css?v=4">
     <script>
-        window.djDeskConfig = {
-            apiBase: '<?php echo addslashes($apiBase); ?>',
-            brandName: '<?php echo addslashes($brandName); ?>',
-            standardDeposit: <?php echo json_encode($standardDeposit); ?>,
-            depositPercent: <?php echo json_encode($depositPercent); ?>,
-            depositMode: <?php echo json_encode($depositMode); ?>,
-            depositPolicy: <?php echo json_encode($depositPolicy); ?>,
-            tipLink: <?php echo json_encode($tipLink); ?>
-        };
+        window.djDeskConfig = <?php echo json_encode([
+            'apiBase' => $apiBase,
+            'brandName' => $brandName,
+            'standardDeposit' => $standardDeposit,
+            'depositPercent' => $depositPercent,
+            'depositMode' => $depositMode,
+            'depositPolicy' => $depositPolicy,
+            'tipLink' => $tipLink,
+        ], JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>;
     </script>
-    <script type="module" src="./app.js?v=302"></script>
+    <script type="module" src="./app.js?v=307"></script>
 <link rel="stylesheet" href="/back-to-top.css?v=2"></head>
 <body>
     <aside>
@@ -98,13 +98,13 @@ if (!$isResetRequested && !empty($config['configured'])) {
                     <ol style="margin-left: 20px; margin-bottom: 8px; line-height: 1.6;">
                         <li>In your hosting control panel (cPanel, etc.), create a MySQL database and user.</li>
                         <li>Open <code>config.php</code> in this folder and update <code>name</code>, <code>user</code>, and <code>pass</code> under the <code>db</code> section.</li>
-                        <li>Refresh this page. All database tables and demo events will automatically initialize!</li>
+                        <li>Refresh this page. All database tables will automatically initialize!</li>
                     </ol>
-                    <small style="color: #94a3b8;">Database status: <?php echo htmlspecialchars($dbMessage); ?></small>
+                    <small style="color: #94a3b8;">Database status: <?php echo htmlspecialchars($dbMessage, ENT_QUOTES, 'UTF-8'); ?></small>
                 </div>
             <?php endif; ?>
         </div>
         <div id="app"></div>
     </main>
-<script src="/back-to-top.js?v=2" defer></script><script src="/mix-lounge-mini.js?v=4" defer></script></body>
+<script src="/back-to-top.js?v=2" defer></script></body>
 </html>

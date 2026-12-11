@@ -80,13 +80,19 @@ Visit your folder in a browser:
 ```
 https://yourdomain.com/requests/
 ```
-On initial launch, the app automatically creates all 20 indexed database tables and seeds demo events (Avery & Jordan Wedding, Northstar Academy Spring Formal, Morgan Birthday Celebration) so you can immediately explore the workspace.
+On first visit the Setup Wizard creates the database tables and your administrator account (you choose the password there; no default password exists). Optionally it seeds sample events, contracts, song requests and sample client records so features can be tested on Staging.
 
-Log in using the administrator credentials configured in `config.php`:
-- **Email:** `admin@example.com`
-- **Password:** `DJDesk2026!`
+**Admin notes (not shown in the app UI)**
+- Sample data: *Settings → Sample Data* loads or removes the seeded records. Removing them also removes the seeded client records and users. Run it before going live.
+- `config.php` is server-owned and is not committed to git. Copy `config.sample.php` to `config.php` only if you want to pre-fill database settings by hand.
+- Once an administrator exists, the setup endpoint requires an admin sign-in, even if `config.php` is edited or deleted.
+- Repeated failed sign-ins are throttled (8 per email and 30 per IP every 15 minutes).
 
-*(You can change your password anytime or update `config.php`).*
+**Lost admin password (works on any host, no terminal needed)**
+1. Choose a long passphrase and compute its SHA-256 hex digest (for example with any local SHA-256 tool).
+2. Upload a file named `data/recovery.txt` (inside this folder) containing only that 64-character digest.
+3. Within 15 minutes, sign in with the admin email and the passphrase itself. The file is deleted automatically and cannot be reused.
+4. Immediately set a new password in Settings.
 
 ---
 
