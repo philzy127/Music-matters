@@ -12,6 +12,7 @@ This report summarizes the security audit, code hardening, stability fixes, UI s
    - `public_html/dj-desk/api/reset.php` *(critical: unauthenticated web page that can wipe all database tables and reset `config.php`)*
    - `public_html/dj-desk/api/emergency-reset.php`
    - `public_html/dj-desk/api/php_errorlog` *(contains server paths and database name)*
+   - `public_html/dj-desk/index.html` *(stale duplicate prototype that hijacked `/dj-desk/` away from `index.php`)*
    - Mix Lounge files (removed for copyright/licensing compliance): `public_html/dj-desk/mix-lounge.php`, `public_html/dj-desk/mix-lounge-data.php`, `public_html/dj-desk/mix-lounge.js`, `public_html/dj-desk/mix-lounge.css`, `public_html/mix-lounge-mini.js`, `public_html/mix-lounge-mini.css`, and any `staging-mix-lounge-private/` directory outside `public_html`.
 2. **Back up `config.php` before pulling/merging into a working copy:**
    - `public_html/dj-desk/config.php` was removed from git tracking and added to `.gitignore` (`config.sample.php` remains the template).
