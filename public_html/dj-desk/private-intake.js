@@ -1,6 +1,6 @@
 import {inquiryFields,bindUnknowns} from './inquiry-details.js?v=3';
 import {arrangeAddons} from './addon-layout.js?v=180';
-import {serviceControls,readServices,syncTechnician} from './service-controls.js?v=213';
+import {serviceControls,readServices,syncTechnician} from './service-controls.js?v=214';
 import {packageDetails} from './package-ui.js?v=221';
 import {calculateDeposit} from './pricing.js?v=180';
 export function privateIntake({body,key,api,esc,field,area,money,message,confirmRequest,type}){

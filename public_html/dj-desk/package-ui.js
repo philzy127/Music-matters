@@ -1,6 +1,6 @@
 import {additionalTimeControl,setAdditionalTimeAvailable,limitSchoolDancing} from './additional-time.js?v=205';
 import {foamSticksControl} from './foam-sticks.js?v=205';
-import {serviceControls,readServices,syncTechnician} from './service-controls.js?v=212';
+import {serviceControls,readServices,syncTechnician} from './service-controls.js?v=214';
 import {schoolPackages,schoolAddons,quoteSchoolPackage} from './school-packages.js?v=221';
 import {discountedTotal} from './pricing.js?v=180';
 import {weddingPackages,weddingAddons,ceremonyCondition,quoteWeddingPackage} from './wedding-packages.js?v=181';
