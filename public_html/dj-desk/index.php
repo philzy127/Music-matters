@@ -60,7 +60,7 @@ if (!$isResetRequested && !empty($config['configured'])) {
             'tipLink' => $tipLink,
         ], JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>;
     </script>
-    <script type="module" src="./app.js?v=306"></script>
+    <script type="module" src="./app.js?v=307"></script>
 <link rel="stylesheet" href="/back-to-top.css?v=2"></head>
 <body>
     <aside>
