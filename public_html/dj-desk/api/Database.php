@@ -717,14 +717,14 @@ class DJ_Database {
     private static function demo_fixture_exists(string $name, string $fixture, string $label): bool {
         $table = self::get_table_name($name);
         $registry = self::get_table_name('demo_records');
-        if (self::get_var("SELECT 1 FROM $registry d JOIN $table t ON t.id = d.key_value WHERE d.table_name = ? AND d.key_name = ?", ["fixture:$name", $fixture])) {
+        $trackedId = self::get_var("SELECT key_value FROM $registry WHERE table_name = ? AND key_name = ? LIMIT 1", ["fixture:$name", $fixture]);
+        if ($trackedId && self::get_var("SELECT 1 FROM $table WHERE id = ? LIMIT 1", [$trackedId])) {
             return true;
         }
-        $rows = self::get_results(
-            "SELECT t.id, t.body FROM $table t JOIN $registry d ON d.key_value = t.id WHERE d.table_name = ? AND d.key_name = 'id'",
-            [$name]
-        );
-        foreach ($rows as $row) {
+        $idRows = self::get_results("SELECT key_value FROM $registry WHERE table_name = ? AND key_name = 'id'", [$name]);
+        foreach ($idRows as $idRow) {
+            $row = self::get_row("SELECT id, body FROM $table WHERE id = ?", [$idRow['key_value']]);
+            if (!$row) continue;
             $body = json_decode($row['body'], true) ?: [];
             if (($body['name'] ?? '') === $label) {
                 self::mark_demo_fixture($name, $fixture, $row['id']);
@@ -759,6 +759,7 @@ class DJ_Database {
     }
 
     public static function seed_initial_data(bool $allowExistingEvents = false): void {
+        self::create_tables();
         self::change_demo_data(static function () use ($allowExistingEvents): void {
             $events_table = self::get_table_name('events');
             if (!$allowExistingEvents && (int)self::get_var("SELECT COUNT(*) FROM $events_table") > 0) {
@@ -950,7 +951,7 @@ class DJ_Database {
             ]);
 
             self::insert($receipts_table, [
-                'payment_id' => 'pi_test_demo_payment_avery_550',
+                'payment_id' => 'pi_test_demo_' . self::uuid(),
                 'invoice_id' => $invoice1Id,
                 'amount' => 55000,
                 'refunded' => 0,

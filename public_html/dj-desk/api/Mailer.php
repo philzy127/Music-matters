@@ -155,7 +155,7 @@ class DJ_Mailer {
         ];
 
         if (!empty($replyTo) && filter_var($replyTo, FILTER_VALIDATE_EMAIL)) {
-            $payload['reply_to'] = $replyTo;
+            $payload['reply_to'] = [$replyTo];
         }
 
         if (!empty($bcc)) {
@@ -463,11 +463,12 @@ class DJ_Mailer {
             </p>
         ";
 
+        $replyMailto = 'mailto:' . rawurlencode($visitorEmail) . '?subject=' . rawurlencode('Re: Your question for ' . $brandName);
         $html = self::wrapBrandedTemplate(
             "Website Inquiry from {$visitorName}",
             $body,
-            'Open Desk Workspace',
-            'https://music-matters.me/dj-desk/'
+            'Reply to ' . $visitorName,
+            $replyMailto
         );
 
         return self::send($toEmail, "Website Question from {$visitorName}", $html, [
@@ -532,7 +533,7 @@ class DJ_Mailer {
                     </tr>
                     <!-- Main Card -->
                     <tr>
-                        <td class=\"card\" style=\"background-color:#182017;border:1px solid #3a4433;border-radius:14px;padding:36px 32px;box-shadow:0 12px 36px rgba(0,0,0,0.4);\">
+                        <td class=\"card\" style=\"background-color:#182017;color:#e2e8f0;border:1px solid #3a4433;border-radius:14px;padding:36px 32px;box-shadow:0 12px 36px rgba(0,0,0,0.4);\">
                             {$bodyContent}
                             {$buttonHtml}
                         </td>

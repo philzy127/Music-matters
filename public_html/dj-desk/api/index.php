@@ -1428,7 +1428,7 @@ if (preg_match('#^(admin|portal)/events/([a-f0-9-]+)/contracts$#', $path, $m)) {
         $schoolSigner = $school && $deliveryMethod === 'electronic'
             ? DJ_Database::get_row("SELECT id,role FROM $users WHERE email = ?", [$signerEmail])
             : null;
-        if ($schoolSigner && $schoolSigner['role'] !== 'client') json_error('Choose a client account as the school signer.', 422);
+        if ($schoolSigner && $schoolSigner['role'] !== 'client') json_error('That email belongs to an administrator account and cannot be used as a client signer. Use "Add another signer" below with a non-admin email address.', 422);
 
         $content = json_encode($snapshot);
         $contractId = DJ_Database::uuid();
@@ -2588,7 +2588,7 @@ if ($path === 'admin/requests' && $method === 'GET') {
     json_response($results);
 }
 
-if ($method === 'POST' && preg_match('#^admin/requests/([a-f0-9-]+)/(approve|prepare-contract|reopen|withdraw|revise-quote|decline|response|request-information|details|travel-preview)$#', $path, $m)) {
+if ($method === 'POST' && preg_match('#^admin/requests/([a-f0-9-]+)/(approve|prepare-contract|reopen|withdraw|close|revise-quote|decline|response|request-information|details|travel-preview)$#', $path, $m)) {
     require_db();
     $admin = require_admin();
     if (!hash_equals((string)$admin['csrf'], (string)($_SERVER['HTTP_X_CSRF_TOKEN'] ?? ''))) json_error('Refresh and try again.', 403);
@@ -2618,12 +2618,16 @@ if ($method === 'POST' && preg_match('#^admin/requests/([a-f0-9-]+)/(approve|pre
         json_response(DJ_InquiryReview::travel($b, $input, DJ_InquiryReview::settings($config)));
     }
 
-    if (in_array($action, ['reopen', 'withdraw', 'revise-quote'], true)) {
-        if (!$approvedForContract && !($action === 'revise-quote' && $active) &&
-            !($action === 'reopen' && in_array($row['state'], ['Declined', 'Withdrawn'], true) && empty($row['event_id']))) {
+    if (in_array($action, ['reopen', 'withdraw', 'close', 'revise-quote'], true)) {
+        if (!$approvedForContract && !in_array($action, ['revise-quote', 'close'], true) &&
+            !($action === 'reopen' && in_array($row['state'], ['Declined', 'Withdrawn', 'Closed'], true) && empty($row['event_id']))) {
             json_error('This action requires an inquiry without a booking or contract.', 409);
         }
+        if ($action === 'close' && !$active && !$approvedForContract) {
+            json_error('Only an open or unbooked inquiry can be closed.', 409);
+        }
         $reason = is_string($input['reason'] ?? null) ? trim($input['reason']) : '';
+        if ($action === 'close' && $reason === '') $reason = 'Closed before booking';
         if ($reason === '' || strlen($reason) > 1000) json_error('Enter a reason of up to 1,000 characters.', 422);
         if ($action === 'revise-quote') {
             $amount = filter_var($input['amount'] ?? null, FILTER_VALIDATE_FLOAT);
@@ -2639,9 +2643,9 @@ if ($method === 'POST' && preg_match('#^admin/requests/([a-f0-9-]+)/(approve|pre
             $reason = number_format($previous, 2) . ' → ' . number_format($amount, 2) . '. ' . $reason;
         }
         unset($b['informationRequest'], $b['travelReview'], $b['holdUntil']);
-        $labels = ['reopen' => 'Reopened', 'withdraw' => 'Approval withdrawn', 'revise-quote' => 'Quote revised'];
-        $saveInquiry(DJ_InquiryReview::audit($b, $labels[$action], $actor, $reason),
-            $action === 'withdraw' ? 'Withdrawn' : (DJ_InquiryReview::missing($b) ? 'Pending' : 'Ready for review'));
+        $labels = ['reopen' => 'Reopened', 'withdraw' => 'Approval withdrawn', 'close' => 'Inquiry closed', 'revise-quote' => 'Quote revised'];
+        $nextState = $action === 'close' ? 'Closed' : ($action === 'withdraw' ? 'Withdrawn' : (DJ_InquiryReview::missing($b) ? 'Pending' : 'Ready for review'));
+        $saveInquiry(DJ_InquiryReview::audit($b, $labels[$action], $actor, $reason), $nextState);
         json_response(['message' => $labels[$action] . '.']);
     }
 
